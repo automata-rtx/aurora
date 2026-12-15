@@ -246,7 +246,7 @@ std::optional<d3d9::TextureTint> texture_tint(const GXState& state, GXTexMapID m
   const TevStage* ramp = &first;
   auto mask = GX_CC_TEXC;
   u8 diffuseScale = 0;
-  bool useRasterAlpha = false;
+  auto input = d3d9::TintInput::Texture;
   if (two) {
     const auto& c = next.colorPass;
     if (!simple_add(next.colorOp)) {
@@ -261,7 +261,7 @@ std::optional<d3d9::TextureTint> texture_tint(const GXState& state, GXTexMapID m
       // only for coverage. Sampling its grey mask as RGB creates white seams.
       ramp = &next;
       mask = GX_CC_CPREV;
-      useRasterAlpha = true;
+      input = d3d9::TintInput::RasterAlpha;
     } else if (first.colorPass == ColorPass{GX_CC_TEXC, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO} &&
         next.colorOp.scale == GX_CS_SCALE_1) {
       // J2D can sample first and recolour PREV in a second stage.
@@ -305,7 +305,7 @@ std::optional<d3d9::TextureTint> texture_tint(const GXState& state, GXTexMapID m
   if (!low || !high) {
     return std::nullopt;
   }
-  return d3d9::TextureTint{*low, *high, diffuseScale, subtract, useRasterAlpha};
+  return d3d9::TextureTint{*low, *high, diffuseScale, subtract, input};
 }
 
 bool plain_sample(const GXState& state, const TevStage& stage) {
@@ -545,6 +545,56 @@ struct TexGen {
 bool unit_add(const TevStage& stage) {
   return simple_add(stage.colorOp) && stage.colorOp.scale == GX_CS_SCALE_1 &&
          simple_add(stage.alphaOp) && stage.alphaOp.scale == GX_CS_SCALE_1;
+}
+
+// Large translucent shells can colour their two sides independently of the
+// textures used for coverage. Keep that colour in TFACTOR so even black
+// survives Remix's normalization of vertex RGB. Never change the mesh or UVs.
+std::optional<d3d9::TextureTint> blended_tint(const GXState& state, GXTexMapID map) {
+  using Input = d3d9::TintInput;
+  using Tint = d3d9::TextureTint;
+  if (state.blendMode != GX_BM_BLEND || state.numTevStages == 0) return std::nullopt;
+  const auto& first = state.tevStages[0];
+  const auto& c = first.colorPass;
+  if (state.numTevStages == 1 && map == GX_TEXMAP_NULL && unit_add(first)) {
+    if (c == ColorPass{GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO}) {
+      return Tint{0, 0, 0, 0, Input::Constant};
+    }
+    if (c.a == GX_CC_ZERO && c.d == GX_CC_ZERO && (c.b == GX_CC_RASC || c.c == GX_CC_RASC) &&
+        first.tevSwapRas < MaxTevSwap && !state.tevSwapTable[first.tevSwapRas]) {
+      if (auto rgb = constant_rgb(state, first, c.b == GX_CC_RASC ? c.c : c.b)) {
+        return Tint{0, *rgb, 0, 0, Input::RasterColor};
+      }
+    }
+  }
+  if (map == GX_TEXMAP_NULL || first.texMapId != map || !plain_sample(state, first)) return std::nullopt;
+  if (state.numTevStages == 3) {
+    const auto& last = state.tevStages[2];
+    // mix(C0, K, PREV) is constant for equal endpoints. The intervening
+    // stages may still animate opacity. Retain the base coverage sample.
+    if (simple_add(last.colorOp) && last.colorOp.scale == GX_CS_SCALE_1 &&
+        last.colorPass == ColorPass{GX_CC_C0, GX_CC_KONST, GX_CC_CPREV, GX_CC_ZERO}) {
+      auto rgb = constant_rgb(state, last, GX_CC_KONST);
+      if (rgb && rgb == constant_rgb(state, last, GX_CC_C0)) {
+        return Tint{0, *rgb, 0, 0, Input::Constant};
+      }
+    }
+  } else if (state.numTevStages == 2 && unit_add(first) && unit_add(state.tevStages[1])) {
+    const auto& next = state.tevStages[1];
+    if (c == ColorPass{GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C1} &&
+        next.colorPass == ColorPass{GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV}) {
+      return Tint{0, material_color(state.colorRegs[2]) & 0xffffff, 0, 0, Input::Constant};
+    }
+    // Approximate an additive two-mask glint with the first scrolling
+    // texture and its lit endpoint. Remix reads the first stage.
+    if (state.blendFacSrc == GX_BL_SRCALPHA && state.blendFacDst == GX_BL_ONE &&
+        c == ColorPass{GX_CC_C0, GX_CC_KONST, GX_CC_TEXC, GX_CC_ZERO} &&
+        next.colorPass == ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV, GX_CC_ZERO} &&
+        plain_sample(state, next)) {
+      if (auto rgb = constant_rgb(state, first, GX_CC_KONST)) return Tint{0, *rgb, 0};
+    }
+  }
+  return std::nullopt;
 }
 
 // The dome and outer haze pass C0 through A. Haze coverage is A0 times
@@ -861,6 +911,7 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
   Material material;
   material.select(state, map);
   draw.tint = texture_tint(state, map);
+  if (!sky && !draw.tint) draw.tint = blended_tint(state, map);
   draw.textureAlphaFactor = texture_alpha_factor(state, map);
   const auto alphaScale = sky && state.numTevStages == 1 ? sky_material(draw, material, state) : 255u;
   if (draw.rasterAlphaOnly) draw.textureAlphaFactor.reset();

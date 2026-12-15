@@ -553,6 +553,74 @@ TEST_F(D3D9Decode, AdditiveTextureUsesIndependentMapCoordinateAndFactor) {
   EXPECT_FALSE(draw.secondary);
 }
 
+TEST_F(D3D9Decode, UntexturedBlendKeepsKonstSeparateFromVertexCoverage) {
+  set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
+  const std::vector<u8> triangle{0, 0, 33, 66, 99, 128, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 255};
+  state.numTevStages = 1;
+  state.blendMode = GX_BM_BLEND;
+  auto& stage = state.tevStages[0];
+  stage.colorPass = {GX_CC_ZERO, GX_CC_KONST, GX_CC_RASC, GX_CC_ZERO};
+  stage.alphaPass = {GX_CA_RASA, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO};
+  stage.kcSel = GX_TEV_KCSEL_K0;
+  state.kcolors[0] = {1, 0.5f, 0.25f, 0};
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(map, GX_TEXMAP_NULL);
+  ASSERT_TRUE(draw.tint);
+  EXPECT_EQ(draw.tint->input, d3d9::TintInput::RasterColor);
+  EXPECT_EQ(draw.tint->high, 0xff8040u);
+  EXPECT_EQ(draw.vertices[0].color, 0x80214263u);
+  stage.colorPass = {GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO};
+  ASSERT_TRUE(decode(triangle));
+  ASSERT_TRUE(draw.tint);
+  EXPECT_EQ(draw.tint->input, d3d9::TintInput::Constant);
+  EXPECT_EQ(draw.tint->high, 0u);
+  EXPECT_EQ(draw.vertices[0].color >> 24, 128u);
+  stage.colorOp.bias = GX_TB_ADDHALF;
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_FALSE(draw.tint);
+}
+
+TEST_F(D3D9Decode, BlendedMaskRequiresEqualEndpointsOrAnAdditiveGlint) {
+  const std::vector<u8> triangle{0, 0, 1, 0, 0, 1};
+  state.numTevStages = 3;
+  state.blendMode = GX_BM_BLEND;
+  auto& first = state.tevStages[0];
+  first.texMapId = GX_TEXMAP0;
+  first.texCoordId = GX_TEXCOORD0;
+  first.colorPass.d = GX_CC_TEXC;
+  first.alphaPass = {GX_CA_ZERO, GX_CA_RASA, GX_CA_TEXA, GX_CA_ZERO};
+  auto& last = state.tevStages[2];
+  last.kcSel = GX_TEV_KCSEL_K2;
+  last.colorPass = {GX_CC_C0, GX_CC_KONST, GX_CC_CPREV, GX_CC_ZERO};
+  state.colorRegs[1] = {0, 0, 0, 1};
+  state.kcolors[2] = {0, 0, 0, 0};
+  ASSERT_TRUE(decode(triangle));
+  ASSERT_TRUE(draw.tint);
+  EXPECT_EQ(draw.tint->input, d3d9::TintInput::Constant);
+  EXPECT_EQ(draw.tint->high, 0u);
+  EXPECT_EQ(map, GX_TEXMAP0);
+  state.kcolors[2] = {1, 0, 0, 0};
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_FALSE(draw.tint);
+
+  state.numTevStages = 2;
+  state.blendFacSrc = GX_BL_SRCALPHA;
+  state.blendFacDst = GX_BL_ONE;
+  first.kcSel = GX_TEV_KCSEL_K2;
+  first.colorPass = {GX_CC_C0, GX_CC_KONST, GX_CC_TEXC, GX_CC_ZERO};
+  auto& next = state.tevStages[1];
+  next.texMapId = GX_TEXMAP1;
+  next.texCoordId = GX_TEXCOORD1;
+  next.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV, GX_CC_ZERO};
+  ASSERT_TRUE(decode(triangle));
+  ASSERT_TRUE(draw.tint);
+  EXPECT_EQ(draw.tint->input, d3d9::TintInput::Texture);
+  EXPECT_EQ(draw.tint->high, 0xff0000u);
+  state.blendFacDst = GX_BL_INVSRCALPHA;
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_FALSE(draw.tint);
+}
+
 TEST_F(D3D9Decode, MaskWithFadingKonstAndScaledRasterColour) {
   state.numTevStages = 2;
   auto& first = state.tevStages[0];
@@ -619,7 +687,7 @@ TEST_F(D3D9Decode, RasterAlphaDrivesColourIndependentlyOfTextureCoverage) {
   state.colorRegs[GX_TEVREG1] = {0, 0, 0, 1};
   ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
   ASSERT_TRUE(draw.tint);
-  EXPECT_TRUE(draw.tint->useRasterAlpha);
+  EXPECT_EQ(draw.tint->input, d3d9::TintInput::RasterAlpha);
   EXPECT_EQ(draw.tint->high, 0u);
   EXPECT_EQ(map, GX_TEXMAP0);
   next.colorPass.b = GX_CC_TEXC;

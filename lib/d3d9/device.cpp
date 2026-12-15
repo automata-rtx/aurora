@@ -433,9 +433,12 @@ bool set_material(const Draw& draw) noexcept {
     d->SetTextureStageState(0, D3DTSS_CONSTANT, 0xff000000 | tint->high);
   }
   d->SetTextureStageState(0, D3DTSS_COLORARG1, ramp ? D3DTA_CONSTANT : tint ? D3DTA_TFACTOR : D3DTA_DIFFUSE);
-  const DWORD mask = tint && tint->useRasterAlpha ? D3DTA_DIFFUSE | D3DTA_ALPHAREPLICATE : D3DTA_TEXTURE;
+  const auto input = tint ? tint->input : TintInput::Texture;
+  const DWORD mask = input == TintInput::RasterAlpha ? D3DTA_DIFFUSE | D3DTA_ALPHAREPLICATE
+                     : input == TintInput::RasterColor ? D3DTA_DIFFUSE : D3DTA_TEXTURE;
   d->SetTextureStageState(0, D3DTSS_COLORARG2, ramp ? D3DTA_TFACTOR : mask);
-  d->SetTextureStageState(0, D3DTSS_COLOROP, ramp ? D3DTOP_LERP : image ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
+  const bool modulate = input == TintInput::RasterColor || (image && input != TintInput::Constant);
+  d->SetTextureStageState(0, D3DTSS_COLOROP, ramp ? D3DTOP_LERP : modulate ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
   d->SetTextureStageState(0, D3DTSS_ALPHAARG1, draw.textureAlphaFactor ? D3DTA_TFACTOR : D3DTA_DIFFUSE);
   const auto* shade = draw.secondary ? draw.secondary->shade.get() : nullptr;
   // Shaded highlights output KONST alpha independently of all three images.

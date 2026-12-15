@@ -73,11 +73,12 @@ struct SecondaryTexture {
   std::unique_ptr<ShadeMask> shade;
   std::vector<DualUVVertex> vertices;
 };
+enum class TintInput : uint8_t { Texture, RasterAlpha, RasterColor, Constant };
 struct TextureTint {
   uint32_t low{}, high{}; // RGB at black and white texels
   uint8_t diffuseScale{}; // 0 skips the subsequent raster colour multiply
   uint32_t subtract{}; // signed TEV offset applied after interpolation
-  bool useRasterAlpha{}; // texture supplies coverage only
+  TintInput input{}; // Constant selects high directly, independent of texture coverage
 };
 struct Draw {
   // Exactly one vertex stream is populated. Ordinary draws retain the TEX1 stride.
