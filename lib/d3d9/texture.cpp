@@ -117,14 +117,14 @@ bool bind_texture(Draw& draw, uint32_t map) noexcept {
     return false;
   }
   // A missing secondary image must never hide the base or reuse an old highlight.
-  if (draw.highlight && draw.highlight->shade) {
-    auto& shade = *draw.highlight->shade;
+  if (draw.secondary && draw.secondary->shade) {
+    auto& shade = *draw.secondary->shade;
     if (!bind_stage(shade.stage, shade.map)) {
       shade.stage.texture.reset();
     }
   }
-  if (draw.highlight && !bind_stage(draw.highlight->stage, draw.highlight->map)) {
-    draw.highlight->stage.texture.reset();
+  if (draw.secondary && !bind_stage(draw.secondary->stage, draw.secondary->map)) {
+    draw.secondary->stage.texture.reset();
   }
   return true;
 }

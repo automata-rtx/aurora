@@ -542,12 +542,103 @@ struct TexGen {
   }
 };
 
+bool unit_add(const TevStage& stage) {
+  return simple_add(stage.colorOp) && stage.colorOp.scale == GX_CS_SCALE_1 &&
+         simple_add(stage.alphaOp) && stage.alphaOp.scale == GX_CS_SCALE_1;
+}
+
+// The dome and outer haze pass C0 through A. Haze coverage is A0 times
+// raster alpha, even on the inner layer where the texture modulates RGB.
+u32 sky_material(d3d9::Draw& draw, Material& material, const GXState& state) {
+  const auto& stage = state.tevStages[0];
+  if (!unit_add(stage)) return 255;
+  const auto c0 = material_color(state.colorRegs[1]);
+  if (stage.colorPass == ColorPass{GX_CC_C0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO}) {
+    material.constant = (material.constant & 0xff000000) | (c0 & 0xffffff);
+  }
+  if (stage.alphaPass == AlphaPass{GX_CA_A0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO}) {
+    material.constant = (material.constant & 0xffffff) | (c0 & 0xff000000);
+    draw.rasterAlphaOnly = true;
+  } else if (stage.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_A0, GX_CA_RASA, GX_CA_ZERO}) {
+    draw.rasterAlphaOnly = true;
+    return c0 >> 24;
+  }
+  return 255;
+}
+
+bool sky_clouds(d3d9::Draw& draw, const GXState& state, const Layout& layout, TexGen& secondGen) {
+  const auto& first = state.tevStages[0];
+  const auto& second = state.tevStages[1];
+  const auto& mix = state.tevStages[2];
+  if (!unit_add(first) || !unit_add(second) || !unit_add(mix) ||
+      !plain_sample(state, first) || !plain_sample(state, second) ||
+      first.colorPass != ColorPass{GX_CC_TEXC, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO} ||
+      second.colorPass != ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV, GX_CC_ZERO} ||
+      mix.colorPass != ColorPass{GX_CC_C0, GX_CC_KONST, GX_CC_CPREV, GX_CC_ZERO} ||
+      mix.kcSel != GX_TEV_KCSEL_K0 ||
+      mix.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_A0, GX_CA_APREV, GX_CA_ZERO}) {
+    return false;
+  }
+  u8 weight = 255;
+  if (first.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_A1, GX_CA_TEXA, GX_CA_ZERO} &&
+      second.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_A1, GX_CA_TEXA, GX_CA_APREV}) {
+    weight = static_cast<u8>(material_color(state.colorRegs[2]) >> 24);
+  } else if (first.alphaPass != AlphaPass{GX_CA_TEXA, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO} ||
+             second.alphaPass != AlphaPass{GX_CA_TEXA, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV}) {
+    return false;
+  }
+  const u32 c0 = material_color(state.colorRegs[1]);
+  const u32 k0 = material_color(state.kcolors[0]);
+  draw.secondary = std::make_unique<d3d9::SecondaryTexture>();
+  draw.secondary->cloud = d3d9::CloudBlend{c0 & 0xffffff, (k0 & 0xffffff) | (c0 & 0xff000000), weight};
+  draw.secondary->map = second.texMapId;
+  secondGen.setup(draw.secondary->stage, state, layout, second.texCoordId);
+  draw.tint.reset();
+  draw.textureAlphaFactor.reset();
+  return true;
+}
+
+// The moon uses the first image for RGB, a disc mask and a phase mask.
+// The first two generators share UVs, so the existing two-UV stream suffices.
+bool sky_masks(d3d9::Draw& draw, const GXState& state, const Layout& layout, const TexGen& baseGen, TexGen& secondGen) {
+  const auto& base = state.tevStages[0];
+  const auto& mask = state.tevStages[1];
+  const auto& phase = state.tevStages[2];
+  constexpr ColorPass pass{GX_CC_CPREV, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO};
+  if (!unit_add(base) || !unit_add(mask) || !unit_add(phase) ||
+      !plain_sample(state, base) || !plain_sample(state, mask) || !plain_sample(state, phase) ||
+      base.colorPass != ColorPass{GX_CC_TEXC, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C0} ||
+      base.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO} ||
+      mask.colorPass != pass || phase.colorPass != pass ||
+      mask.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_A0, GX_CA_TEXA, GX_CA_ZERO} ||
+      phase.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_TEXA, GX_CA_APREV, GX_CA_ZERO}) {
+    return false;
+  }
+  TexGen maskGen;
+  d3d9::TextureStage maskStage;
+  maskGen.setup(maskStage, state, layout, mask.texCoordId);
+  if (!baseGen.separate || !maskGen.separate || baseGen.config.src != maskGen.config.src) return false;
+  draw.secondary = std::make_unique<d3d9::SecondaryTexture>();
+  auto& layers = *draw.secondary;
+  layers.coverageMasks = true;
+  layers.shade = std::make_unique<d3d9::ShadeMask>();
+  layers.shade->stage = std::move(maskStage);
+  layers.shade->map = mask.texMapId;
+  layers.map = phase.texMapId;
+  secondGen.setup(layers.stage, state, layout, phase.texCoordId);
+  const u32 c0 = material_color(state.colorRegs[1]);
+  layers.rgb = c0 & 0xffffff;
+  draw.textureAlphaFactor = static_cast<u8>(c0 >> 24);
+  draw.tint.reset();
+  return true;
+}
+
 // Shaded albedo with a moving glint (e.g. eye materials). GX starts with
 // lighting * shade + register, multiplies by albedo, then adds a lit glint.
 // For unlit DX9 retain the three images and their independent UV transforms.
 // Skip the lighting offset and compensating 4x gain. Keep albedo in slot 0.
 bool shaded_highlight(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, const Layout& layout,
-                      TexGen& baseGen, TexGen& highlightGen) {
+                      TexGen& baseGen, TexGen& secondGen) {
   const auto& shade = state.tevStages[0];
   const auto& base = state.tevStages[1];
   const auto& add = state.tevStages[2];
@@ -574,14 +665,14 @@ bool shaded_highlight(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, c
   if (!alpha || !baseGen.separate || !candidate.separate || candidate.config.src != baseGen.config.src) {
     return false;
   }
-  draw.highlight = std::make_unique<d3d9::Highlight>();
-  auto& highlight = *draw.highlight;
+  draw.secondary = std::make_unique<d3d9::SecondaryTexture>();
+  auto& highlight = *draw.secondary;
   highlight.shade = std::make_unique<d3d9::ShadeMask>();
   highlight.shade->map = shade.texMapId;
   highlight.shade->stage = std::move(draw.base);
   highlight.map = add.texMapId;
   highlight.rgb = 0xffffff;
-  highlightGen.setup(highlight.stage, state, layout, add.texCoordId);
+  secondGen.setup(highlight.stage, state, layout, add.texCoordId);
   draw.base = std::move(albedo);
   draw.textureAlphaFactor = *alpha;
   map = base.texMapId;
@@ -755,13 +846,14 @@ bool build_indices(std::vector<u16>& result, GXPrimitive prim, u16 count, Bytes 
 } // namespace
 
 bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, GXPrimitive prim, GXVtxFmt fmt,
-                      u16 vertexCount, Bytes vertices, Bytes indices, bool indexedBlend) noexcept {
+                      u16 vertexCount, Bytes vertices, Bytes indices, bool indexedBlend, bool sky) noexcept {
   Layout layout;
   if (!vertexCount || state.numTevStages > MaxTevStages || !layout.build(state, fmt) ||
       vertices.size() != vertexCount * layout.stride) {
     return false;
   }
   draw = {};
+  draw.sky = sky;
   if (!build_indices(draw.indices, prim, vertexCount, indices)) {
     return false;
   }
@@ -770,6 +862,8 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
   material.select(state, map);
   draw.tint = texture_tint(state, map);
   draw.textureAlphaFactor = texture_alpha_factor(state, map);
+  const auto alphaScale = sky && state.numTevStages == 1 ? sky_material(draw, material, state) : 255u;
+  if (draw.rasterAlphaOnly) draw.textureAlphaFactor.reset();
   TexGen texgen;
   texgen.setup(draw.base, state, layout, material.coord);
 
@@ -807,20 +901,23 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
     }
   }
 
-  TexGen highlightGen;
+  TexGen secondGen;
   if (state.numTevStages == 3) {
-    shaded_highlight(draw, map, state, layout, texgen, highlightGen);
+    if (!sky || (!sky_clouds(draw, state, layout, secondGen) &&
+                 !sky_masks(draw, state, layout, texgen, secondGen))) {
+      shaded_highlight(draw, map, state, layout, texgen, secondGen);
+    }
   } else if (const auto rgb = highlight_rgb(state, map, draw.tint.has_value())) {
     const auto& add = state.tevStages[1];
-    draw.highlight = std::make_unique<d3d9::Highlight>();
-    draw.highlight->map = add.texMapId;
-    draw.highlight->rgb = *rgb;
-    highlightGen.setup(draw.highlight->stage, state, layout, add.texCoordId);
+    draw.secondary = std::make_unique<d3d9::SecondaryTexture>();
+    draw.secondary->map = add.texMapId;
+    draw.secondary->rgb = *rgb;
+    secondGen.setup(draw.secondary->stage, state, layout, add.texCoordId);
   }
   if (draw.palette) {
     draw.palette->vertices.reserve(vertexCount);
-  } else if (draw.highlight) {
-    draw.highlight->vertices.reserve(vertexCount);
+  } else if (draw.secondary) {
+    draw.secondary->vertices.reserve(vertexCount);
   } else {
     draw.vertices.reserve(vertexCount);
   }
@@ -833,8 +930,11 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
     const auto uv = texgen.uv(state, inputs, vertex);
     // Generate both sets from the original GX inputs, before mixed PN
     // matrices can change the position or normal used by the second map.
-    const auto secondary = draw.highlight ? highlightGen.uv(state, inputs, vertex) : Vec{};
-    const u32 color = (inputs.color[material.channel] & material.vertexMask) | material.constant;
+    const auto secondary = draw.secondary ? secondGen.uv(state, inputs, vertex) : Vec{};
+    u32 color = (inputs.color[material.channel] & material.vertexMask) | material.constant;
+    if (alphaScale != 255) {
+      color = (color & 0xffffff) | ((((color >> 24) * alphaScale + 127) / 255) << 24);
+    }
     if (draw.palette) {
       const u8 index = remap[vertex[0] / 3];
       // The implicit weight is zero. Both reads address a valid matrix.
@@ -851,8 +951,8 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
     }
     const d3d9::Vertex base{inputs.pos.x, inputs.pos.y, inputs.pos.z, inputs.nrm.x, inputs.nrm.y, inputs.nrm.z,
                             color, uv.x, uv.y};
-    if (draw.highlight) {
-      draw.highlight->vertices.push_back({base, secondary.x, secondary.y});
+    if (draw.secondary) {
+      draw.secondary->vertices.push_back({base, secondary.x, secondary.y});
     } else {
       draw.vertices.push_back(base);
     }

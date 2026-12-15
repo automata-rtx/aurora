@@ -21,6 +21,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <unordered_map>
 #include <utility>
 
@@ -42,6 +43,13 @@ struct CachedTexture {
 // before the window thread touches it. Only the window thread touches COM resources.
 std::vector<Draw> s_draws;
 bool s_offscreen{};
+bool s_sky{};
+struct SkyBuffers {
+  ComPtr<IDirect3DVertexBuffer9> vertices;
+  ComPtr<IDirect3DIndexBuffer9> indices;
+  UINT vertexBytes{}, indexBytes{};
+};
+std::vector<SkyBuffers> s_skyBuffers;
 HMODULE s_module{};
 FARPROC s_initializeRemix{};
 #ifdef AURORA_REMIX_SDK
@@ -248,8 +256,14 @@ bool set_viewport(const Draw& draw, Matrix& projection) noexcept {
   if (right <= x || bottom <= y) {
     return false;
   }
-  const D3DVIEWPORT9 viewport{
+  D3DVIEWPORT9 viewport{
       x, y, right - x, bottom - y, std::clamp(draw.minZ, 0.f, 1.f), std::clamp(draw.maxZ, 0.f, 1.f)};
+  // Signal a far backdrop before Remix prepares raster state, including
+  // untextured layers. Preserve native depth and all occlusion writers.
+  if (s_initializeRemix && draw.sky && draw.colorWrite &&
+      (!draw.depthTest || (!draw.depthWrite && draw.depthFunc == GX_LEQUAL))) {
+    viewport.MinZ = viewport.MaxZ = 1.f;
+  }
   // GX viewports may extend beyond the target. Preserve their scale and offset when
   // restricting D3D's viewport to the backbuffer. Align 2D draws to D3D9 pixel centres.
   const float offset = draw.perspective ? 0.f : -0.5f;
@@ -309,6 +323,70 @@ void disable_stage(DWORD index) noexcept {
   s_device->SetTextureStageState(index, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 }
 
+// Keep both scrolling samples independent. RGB uses their product to
+// interpolate shadow to lit. Alpha saturates the weighted sum before A0.
+void set_clouds(const Draw& draw, IDirect3DTexture9* second) noexcept {
+  auto* d = s_device.Get();
+  const auto& cloud = *draw.secondary->cloud;
+  set_sampler(0, draw.base);
+  set_sampler(1, draw.secondary->stage);
+  d->SetTexture(1, second);
+  d->SetRenderState(D3DRS_TEXTUREFACTOR, (DWORD(cloud.weight) << 24) | cloud.shadow);
+  d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+  d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+  d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR);
+  d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+  d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
+  d->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+  d->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TEXTURE);
+  d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_MODULATE);
+  d->SetTextureStageState(1, D3DTSS_ALPHAARG0, D3DTA_CURRENT);
+  d->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+  d->SetTextureStageState(1, D3DTSS_ALPHAARG2, D3DTA_TFACTOR);
+  d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_MULTIPLYADD);
+  d->SetTextureStageState(2, D3DTSS_CONSTANT, cloud.lit);
+  d->SetTextureStageState(2, D3DTSS_COLORARG0, D3DTA_CURRENT);
+  d->SetTextureStageState(2, D3DTSS_COLORARG1, D3DTA_CONSTANT);
+  d->SetTextureStageState(2, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+  d->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_LERP);
+  d->SetTextureStageState(2, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+  d->SetTextureStageState(2, D3DTSS_ALPHAARG2, D3DTA_CONSTANT);
+  d->SetTextureStageState(2, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+}
+
+// Remix rerasterizes sky draws after the original D3D9 command. Supply
+// bound streams for that path. Reuse slots and discard their old contents.
+bool submit_sky(size_t slot, const void* data, UINT stride, UINT vertices, const uint16_t* indices, UINT count) {
+  auto* d = s_device.Get();
+  if (slot == s_skyBuffers.size()) s_skyBuffers.emplace_back();
+  auto& buffers = s_skyBuffers[slot];
+  constexpr DWORD usage = D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC;
+  const UINT vb = vertices * stride, ib = count * sizeof(uint16_t);
+  if (!buffers.vertices || buffers.vertexBytes < vb) {
+    buffers.vertexBytes = std::max(vb, 4096u);
+    if (!check(d->CreateVertexBuffer(buffers.vertexBytes, usage, 0, D3DPOOL_DEFAULT,
+                                     buffers.vertices.ReleaseAndGetAddressOf(), nullptr), "CreateVertexBuffer")) return false;
+  }
+  if (!buffers.indices || buffers.indexBytes < ib) {
+    buffers.indexBytes = std::max(ib, 1024u);
+    if (!check(d->CreateIndexBuffer(buffers.indexBytes, usage, D3DFMT_INDEX16, D3DPOOL_DEFAULT,
+                                    buffers.indices.ReleaseAndGetAddressOf(), nullptr), "CreateIndexBuffer")) return false;
+  }
+  auto upload = [](auto* buffer, const void* src, UINT bytes) {
+    void* dst = nullptr;
+    if (!check(buffer->Lock(0, bytes, &dst, D3DLOCK_DISCARD), "Sky buffer lock")) return false;
+    std::memcpy(dst, src, bytes);
+    return check(buffer->Unlock(), "Sky buffer unlock");
+  };
+  if (!upload(buffers.vertices.Get(), data, vb) || !upload(buffers.indices.Get(), indices, ib)) return false;
+  const bool ok = check(d->SetStreamSource(0, buffers.vertices.Get(), 0, stride), "SetStreamSource") &&
+                  check(d->SetIndices(buffers.indices.Get()), "SetIndices") &&
+                  check(d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, vertices, 0, count / 3), "DrawIndexedPrimitive");
+  d->SetStreamSource(0, nullptr, 0, 0);
+  d->SetIndices(nullptr);
+  return ok;
+}
+
 bool set_material(const Draw& draw) noexcept {
   auto* d = s_device.Get();
   d->SetRenderState(D3DRS_CULLMODE, draw.cull == GX_CULL_FRONT  ? D3DCULL_CW
@@ -336,6 +414,12 @@ bool set_material(const Draw& draw) noexcept {
     return false;
   }
   d->SetTexture(0, image);
+  if (image && draw.secondary && draw.secondary->cloud) {
+    if (auto* second = texture_for(draw.secondary->stage.texture)) {
+      set_clouds(draw, second);
+      return true;
+    }
+  }
   const auto& tint = draw.tint;
   const bool ramp = tint && tint->low != 0;
   const DWORD rgbFactor = tint ? (ramp ? tint->low : tint->high) : 0xffffff;
@@ -353,9 +437,10 @@ bool set_material(const Draw& draw) noexcept {
   d->SetTextureStageState(0, D3DTSS_COLORARG2, ramp ? D3DTA_TFACTOR : mask);
   d->SetTextureStageState(0, D3DTSS_COLOROP, ramp ? D3DTOP_LERP : image ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
   d->SetTextureStageState(0, D3DTSS_ALPHAARG1, draw.textureAlphaFactor ? D3DTA_TFACTOR : D3DTA_DIFFUSE);
-  const auto* shade = draw.highlight ? draw.highlight->shade.get() : nullptr;
+  const auto* shade = draw.secondary ? draw.secondary->shade.get() : nullptr;
   // Shaded highlights output KONST alpha independently of all three images.
-  d->SetTextureStageState(0, D3DTSS_ALPHAOP, image && !shade ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
+  d->SetTextureStageState(0, D3DTSS_ALPHAOP,
+                          image && !shade && !draw.rasterAlphaOnly ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
   if (has_modifier(draw)) {
     const auto scale = tint->diffuseScale;
     d->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
@@ -374,8 +459,26 @@ bool set_material(const Draw& draw) noexcept {
   if (image) {
     set_sampler(0, draw.base);
   }
-  if (draw.highlight) {
-    const auto& highlight = *draw.highlight;
+  if (draw.secondary && draw.secondary->coverageMasks) {
+    // Stage zero supplies RGB + C0 and A0. Never draw an unmasked rectangle.
+    auto* maskImage = texture_for(shade->stage.texture);
+    auto* phaseImage = texture_for(draw.secondary->stage.texture);
+    if (!image || !maskImage || !phaseImage) return false;
+    d->SetTextureStageState(0, D3DTSS_CONSTANT, draw.secondary->rgb);
+    d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_CONSTANT);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_ADD);
+    for (DWORD i = 1; i <= 2; ++i) {
+      d->SetTexture(i, i == 1 ? maskImage : phaseImage);
+      set_sampler(i, i == 1 ? shade->stage : draw.secondary->stage);
+      d->SetTextureStageState(i, D3DTSS_TEXCOORDINDEX, i - 1);
+      d->SetTextureStageState(i, D3DTSS_COLORARG1, D3DTA_CURRENT);
+      d->SetTextureStageState(i, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+      d->SetTextureStageState(i, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+      d->SetTextureStageState(i, D3DTSS_ALPHAARG2, D3DTA_TEXTURE);
+      d->SetTextureStageState(i, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    }
+  } else if (draw.secondary && !draw.secondary->cloud) {
+    const auto& highlight = *draw.secondary;
     bool shaded = false;
     if (shade) {
       if (auto* maskImage = texture_for(shade->stage.texture)) {
@@ -442,6 +545,8 @@ void set_directional_light(unsigned slot, float x, float y, float z, float r, fl
 }
 void enqueue(Draw&& draw) noexcept { s_draws.emplace_back(std::move(draw)); }
 bool offscreen() noexcept { return s_offscreen; }
+bool sky() noexcept { return s_sky; }
+void set_sky(bool enabled) noexcept { s_sky = enabled; }
 void set_offscreen(bool enabled) noexcept { s_offscreen = enabled; }
 
 bool begin_frame(uint32_t width, uint32_t height) noexcept {
@@ -456,6 +561,7 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
     s_params.BackBufferHeight = height;
     s_params.PresentationInterval = interval();
     auto params = s_params;
+    s_skyBuffers.clear();
     if (!check(s_device->ResetEx(&params, nullptr), "ResetEx")) {
       s_reset = true;
       return false;
@@ -470,6 +576,7 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
     return false;
   }
   s_inScene = true;
+  s_sky = false;
   s_directionalLights = {};
 #ifdef AURORA_REMIX_LIGHT_TEST
   s_lightTest.begin(s_remix);
@@ -499,7 +606,7 @@ void replay() noexcept {
     return;
   }
   auto* d = s_device.Get();
-  static_assert(sizeof(Vertex) == 36 && sizeof(HighlightVertex) == 44);
+  static_assert(sizeof(Vertex) == 36 && sizeof(DualUVVertex) == 44);
   d->SetVertexShader(nullptr);
   d->SetPixelShader(nullptr);
   constexpr DWORD vertexFormat = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE;
@@ -514,6 +621,7 @@ void replay() noexcept {
     blending = enable;
   };
   set_blending(false);
+  size_t skySlot = 0;
   d->SetRenderState(D3DRS_LIGHTING, FALSE);
   d->SetRenderState(D3DRS_FOGENABLE, FALSE);
   d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
@@ -544,7 +652,7 @@ void replay() noexcept {
     if (!set_viewport(draw, projection)) {
       continue;
     }
-    const DWORD format = (draw.palette ? blendFormat : vertexFormat) | (draw.highlight ? D3DFVF_TEX2 : D3DFVF_TEX1);
+    const DWORD format = (draw.palette ? blendFormat : vertexFormat) | (draw.secondary ? D3DFVF_TEX2 : D3DFVF_TEX1);
     if (format != currentFormat) {
       if (!check(d->SetFVF(format), "SetFVF")) continue;
       currentFormat = format;
@@ -554,6 +662,8 @@ void replay() noexcept {
     transform(D3DTS_VIEW, draw.perspective ? view : identity);
     transform(D3DTS_PROJECTION, to_d3d(projection));
     const auto submit = [&](const void* data, UINT stride, UINT vertices, UINT first, UINT indices) {
+      if (draw.sky && s_initializeRemix &&
+          submit_sky(skySlot++, data, stride, vertices, draw.indices.data() + first, indices)) return;
       check(d->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, vertices, indices / 3, draw.indices.data() + first,
                                       D3DFMT_INDEX16, data, stride), "DrawIndexedPrimitiveUP");
     };
@@ -576,14 +686,14 @@ void replay() noexcept {
     } else {
       const auto mv = to_d3d(draw.modelView);
       transform(D3DTS_WORLD, draw.perspective ? DirectX::XMMatrixMultiply(mv, inverseView) : mv);
-      if (draw.highlight) {
-        submit(draw.highlight->vertices.data(), sizeof(HighlightVertex), static_cast<UINT>(count), 0, indexCount);
+      if (draw.secondary) {
+        submit(draw.secondary->vertices.data(), sizeof(DualUVVertex), static_cast<UINT>(count), 0, indexCount);
       } else {
         submit(draw.vertices.data(), sizeof(Vertex), static_cast<UINT>(count), 0, indexCount);
       }
     }
-    if (draw.highlight) {
-      const DWORD last = draw.highlight->shade || has_modifier(draw) ? 2 : 1;
+    if (draw.secondary) {
+      const DWORD last = draw.secondary->shade || draw.secondary->cloud || has_modifier(draw) ? 2 : 1;
       for (DWORD index = 1; index <= last; ++index) {
         disable_stage(index);
         d->SetTexture(index, nullptr);
@@ -625,6 +735,7 @@ void shutdown() noexcept {
   }
   s_draws.clear();
   s_textures.clear();
+  s_skyBuffers.clear();
 #ifdef AURORA_REMIX_LIGHT_TEST
   s_lightTest.shutdown(s_remix);
 #endif
@@ -651,7 +762,7 @@ void shutdown() noexcept {
   s_params = {};
   s_view = Identity;
   s_lightEnabled = {};
-  s_offscreen = s_inScene = s_reset = s_indexedBlend = false;
+  s_sky = s_offscreen = s_inScene = s_reset = s_indexedBlend = false;
   s_errors = 0;
 }
 } // namespace aurora::d3d9

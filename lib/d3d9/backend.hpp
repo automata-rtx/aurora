@@ -31,7 +31,7 @@ struct TextureStage {
   bool linear{true};
   bool projectedUV{};
 };
-struct HighlightVertex {
+struct DualUVVertex {
   Vertex base;
   float u{}, v{};
 };
@@ -56,17 +56,22 @@ struct MatrixPalette {
   std::vector<BlendVertex> vertices;
   std::vector<BlendBatch> batches; // Empty when the whole palette fits.
 };
-// Optional multiplicative mask before the highlight. It shares the base
-// vertex UVs but has its own transform and sampler.
+// Multiplicative mask sharing the base UVs with its own transform and sampler.
 struct ShadeMask {
   TextureStage stage;
   uint32_t map{};
 };
-struct Highlight {
+struct CloudBlend {
+  uint32_t shadow{}, lit{}; // RGB endpoints, with final opacity in lit.a
+  uint8_t weight{};
+};
+struct SecondaryTexture {
+  std::optional<CloudBlend> cloud;
+  bool coverageMasks{}; // both extra samples multiply alpha, preserving base RGB
   TextureStage stage;
   uint32_t map{}, rgb{};
   std::unique_ptr<ShadeMask> shade;
-  std::vector<HighlightVertex> vertices;
+  std::vector<DualUVVertex> vertices;
 };
 struct TextureTint {
   uint32_t low{}, high{}; // RGB at black and white texels
@@ -77,15 +82,16 @@ struct TextureTint {
 struct Draw {
   // Exactly one vertex stream is populated. Ordinary draws retain the TEX1 stride.
   std::vector<Vertex> vertices;
-  std::unique_ptr<Highlight> highlight;
+  std::unique_ptr<SecondaryTexture> secondary;
   std::unique_ptr<MatrixPalette> palette;
   auto vertex_count() const noexcept {
     if (palette) return palette->vertices.size();
-    return highlight ? highlight->vertices.size() : vertices.size();
+    return secondary ? secondary->vertices.size() : vertices.size();
   }
   std::vector<uint16_t> indices; // triangle list
   Matrix modelView{Identity}, projection{Identity}; // projection already converted to forward [0,1] Z
   bool perspective{};
+  bool sky{}, rasterAlphaOnly{};
   TextureStage base;
   float x{}, y{}, width{}, height{}, minZ{}, maxZ{1.f};
   int32_t scissorX{}, scissorY{};
@@ -110,6 +116,8 @@ void replay() noexcept; // after FIFO drain
 IDirect3DDevice9Ex* device() noexcept;
 void end_frame() noexcept;
 bool offscreen() noexcept;
+bool sky() noexcept;
+void set_sky(bool enabled) noexcept;
 void set_offscreen(bool enabled) noexcept;
 [[nodiscard]] bool bind_texture(Draw& draw, uint32_t map) noexcept;
 void trim_textures() noexcept;

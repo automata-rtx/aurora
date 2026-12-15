@@ -45,8 +45,8 @@ TEST_F(D3D9Texture, SnapshotsBytesAndReusesOnlyTheSameRevision) {
 
 TEST_F(D3D9Texture, HighlightRevisionsAndUnavailableSecondaryKeepBase) {
   Draw draw;
-  draw.highlight = std::make_unique<Highlight>();
-  draw.highlight->map = 3;
+  draw.secondary = std::make_unique<SecondaryTexture>();
+  draw.secondary->map = 3;
   auto& other = gx::g_gxState.loadedTextures[3];
   auto secondaryPixels = pixels;
   other = obj;
@@ -55,7 +55,7 @@ TEST_F(D3D9Texture, HighlightRevisionsAndUnavailableSecondaryKeepBase) {
   secondaryPixels[0] = 99;
   ASSERT_TRUE(bind_texture(draw, 0));
   auto base = draw.base.texture;
-  auto highlight = draw.highlight->stage.texture;
+  auto highlight = draw.secondary->stage.texture;
   ASSERT_TRUE(highlight);
   EXPECT_NE(base, highlight);
   EXPECT_EQ(highlight->rgba[0], 99);
@@ -63,13 +63,13 @@ TEST_F(D3D9Texture, HighlightRevisionsAndUnavailableSecondaryKeepBase) {
   secondaryPixels[0] = 17;
   ASSERT_TRUE(bind_texture(draw, 0));
   EXPECT_EQ(base, draw.base.texture);
-  ASSERT_TRUE(draw.highlight->stage.texture);
-  EXPECT_EQ(draw.highlight->stage.texture->rgba[0], 17);
+  ASSERT_TRUE(draw.secondary->stage.texture);
+  EXPECT_EQ(draw.secondary->stage.texture->rgba[0], 17);
   EXPECT_EQ(highlight->rgba[0], 99);
   gx::g_gxState.copyTextures[other.data].revision++;
   ASSERT_TRUE(bind_texture(draw, 0));
   EXPECT_EQ(base, draw.base.texture);
-  EXPECT_FALSE(draw.highlight->stage.texture);
+  EXPECT_FALSE(draw.secondary->stage.texture);
 }
 
 TEST_F(D3D9Texture, TlutChangesWithoutChangingTheIndexImage) {

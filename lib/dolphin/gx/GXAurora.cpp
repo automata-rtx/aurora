@@ -1,4 +1,5 @@
 #include "dolphin/gx/GXAurora.h"
+#include <aurora/d3d9.h>
 
 #include <limits>
 
@@ -84,6 +85,11 @@ void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32
   GX_WRITE_F32(mBackOffset);
   GX_WRITE_F32(mBackScale);
   GX_WRITE_F32(mClamp);
+}
+
+void aurora_d3d9_set_sky(int enabled) {
+  GX_WRITE_AURORA(GX_AURORA_SET_SKY);
+  GX_WRITE_U8(enabled != 0);
 }
 
 void GXCreateFrameBuffer(u32 width, u32 height) {

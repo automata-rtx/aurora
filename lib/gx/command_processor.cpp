@@ -5,6 +5,7 @@
 #include "../internal.hpp"
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
+#include <aurora/d3d9.h>
 #include "gx.hpp"
 #include "pipeline.hpp"
 #include "regs.hpp"
@@ -499,7 +500,8 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
   }
   d3d9::Draw draw;
   GXTexMapID map;
-  if (!decode_d3d9_draw(draw, map, g_gxState, prim, fmt, vtxCount, vertices, indices, d3d9::indexed_blending())) {
+  if (!decode_d3d9_draw(draw, map, g_gxState, prim, fmt, vtxCount, vertices, indices, d3d9::indexed_blending(),
+                        d3d9::sky())) {
     static std::bitset<256> warned;
     if (!warned.test(static_cast<u8>(prim))) {
       warned.set(static_cast<u8>(prim));
@@ -738,6 +740,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     }
 #endif
     gfx::depth_peek::request_snapshot();
+  } else if (subCmd == GX_AURORA_SET_SKY) {
+    [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
+#if defined(AURORA_D3D9)
+    if (d3d9::active()) d3d9::set_sky(enabled);
+#endif
   } else if (subCmd == GX_AURORA_BEGIN_OFFSCREEN) {
     const u32 width = reader.read<u32>();
     const u32 height = reader.read<u32>();
