@@ -1,0 +1,865 @@
+#include "d3d9_decode.hpp"
+
+#include "gx.hpp"
+
+#include <aurora/dl.hpp>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+
+namespace aurora::gx {
+namespace {
+using Vec = Vec3<float>;
+using Matrix = Mat3x4<float>;
+using Bytes = std::span<const u8>;
+
+struct Attribute {
+  GXAttr attr;
+  GXAttrType mode;
+  GXCompType type;
+  u32 offset, count, size;
+  bool nbt3;
+  float scale;
+};
+
+// FIFO scalars and attribute indices are big endian. Indexed arrays can have
+// independent byte order and padding, including little-endian J3D skin data.
+struct Layout {
+  std::array<Attribute, GX_VA_TEX7 + 1> attrs;
+  u32 active = 0;
+  u32 stride = 0;
+
+  bool build(const GXState& state, GXVtxFmt fmt) {
+    if (fmt >= GX_MAX_VTXFMT || state.vtxDesc[GX_VA_POS] == GX_NONE) {
+      return false;
+    }
+    for (u32 i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+      const auto mode = state.vtxDesc[i];
+      if (mode == GX_NONE) {
+        continue;
+      }
+      const auto attr = static_cast<GXAttr>(i);
+      const auto& f = state.vtxFmts[fmt].attrs[i];
+      if (mode > GX_INDEX16 || (i < GX_VA_POS && mode != GX_DIRECT) || f.frac > 31) {
+        return false;
+      }
+      const bool color = i == GX_VA_CLR0 || i == GX_VA_CLR1;
+      if ((color && f.type > GX_RGBA8) ||
+          (!color && i >= GX_VA_POS && (f.type > GX_F32 || f.cnt > (i == GX_VA_NRM ? GX_NRM_NBT3 : GX_POS_XYZ)))) {
+        return false;
+      }
+      const auto count = comp_cnt_count(attr, f.cnt);
+      const u32 size = count * comp_type_size(attr, f.type);
+      const bool nbt3 = i == GX_VA_NRM && f.cnt == GX_NRM_NBT3 && mode != GX_DIRECT;
+      attrs[active++] = {attr, mode, f.type, stride, count, size, nbt3, 1.f / static_cast<float>(1u << f.frac)};
+      stride += mode == GX_DIRECT ? size : (mode == GX_INDEX8 ? 1 : 2) * (nbt3 ? 3 : 1);
+    }
+    return true;
+  }
+};
+
+Vec read_vector(const Attribute& a, const u8* src, std::endian order) {
+  auto at = [&](u32 component) -> float {
+    switch (a.type) {
+    case GX_U8:
+      return src[component] * a.scale;
+    case GX_S8:
+      return read_bits<s8>(src + component) * a.scale;
+    case GX_U16:
+      return read_bits<u16>(src + component * 2, order) * a.scale;
+    case GX_S16:
+      return read_bits<s16>(src + component * 2, order) * a.scale;
+    case GX_F32:
+      return read_bits<float>(src + component * 4, order);
+    default:
+      return 0.f;
+    }
+  };
+  return {at(0), a.count >= 2 ? at(1) : 0.f, a.count >= 3 ? at(2) : 0.f};
+}
+
+u32 argb(u32 r, u32 g, u32 b, u32 a = 255) { return (a << 24) | (r << 16) | (g << 8) | b; }
+
+u32 read_color(GXCompType type, const u8* src, std::endian order) {
+  auto expand = [](u32 value, u32 mask) { return ((value & mask) * 255 + mask / 2) / mask; };
+  switch (type) {
+  case GX_RGB565: {
+    const u32 v = read_bits<u16>(src, order);
+    return argb(expand(v >> 11, 31), expand(v >> 5, 63), expand(v, 31));
+  }
+  case GX_RGBA4: {
+    const u32 v = read_bits<u16>(src, order);
+    return argb(expand(v >> 12, 15), expand(v >> 8, 15), expand(v >> 4, 15), expand(v, 15));
+  }
+  case GX_RGBA6: {
+    const u32 v = order == std::endian::little ? src[0] | (src[1] << 8) | (src[2] << 16)
+                                               : src[2] | (src[1] << 8) | (src[0] << 16);
+    return argb(expand(v >> 18, 63), expand(v >> 12, 63), expand(v >> 6, 63), expand(v, 63));
+  }
+  default: // RGB8, RGBX8 and RGBA8 are byte streams in both orders.
+    return argb(src[0], src[1], src[2], type == GX_RGBA8 ? src[3] : 255);
+  }
+}
+
+struct Inputs {
+  Vec pos, nrm{1.f, 0.f, 0.f}, binrm, tangent;
+  u32 color[2]{0xffffffff, 0xffffffff};
+  Vec uv[MaxTexCoord];
+
+  bool load(const GXState& state, const Layout& layout, const u8* vertex) {
+    for (u32 i = 0; i < layout.active; ++i) {
+      const auto& a = layout.attrs[i];
+      if (a.attr < GX_VA_POS) {
+        continue; // Direct matrix selectors are read separately.
+      }
+      const u8* data = vertex + a.offset;
+      auto order = std::endian::big;
+      const bool nbt = a.attr == GX_VA_NRM && a.count == 9;
+      const u32 step = nbt ? a.size / 3 : a.size;
+      for (u32 slice = 0; slice < (nbt ? 3u : 1u); ++slice) {
+        const u8* src;
+        if (a.mode == GX_DIRECT) {
+          src = data + slice * step;
+        } else {
+          const auto& array = state.arrays[a.attr];
+          const u32 indexNum = a.nbt3 ? slice : 0;
+          const u32 index = a.mode == GX_INDEX8 ? data[indexNum] : read_bits<u16>(data + indexNum * 2);
+          const u32 offset = index * array.stride + slice * step;
+          if (array.data == nullptr || offset > array.size || step > array.size - offset) {
+            return false;
+          }
+          src = static_cast<const u8*>(array.data) + offset;
+          order = array.le ? std::endian::little : std::endian::big;
+        }
+        if (a.attr == GX_VA_POS) {
+          pos = read_vector(a, src, order);
+        } else if (a.attr == GX_VA_NRM) {
+          (slice == 0 ? nrm : slice == 1 ? binrm : tangent) = read_vector(a, src, order);
+        } else if (a.attr == GX_VA_CLR0 || a.attr == GX_VA_CLR1) {
+          color[a.attr - GX_VA_CLR0] = read_color(a.type, src, order);
+        } else {
+          uv[a.attr - GX_VA_TEX0] = read_vector(a, src, order);
+        }
+      }
+    }
+    return true;
+  }
+};
+
+Vec transform(const Matrix& matrix, Vec xyz, float w) {
+  auto dot = [&](const Vec4<float>& row) { return xyz.x * row[0] + xyz.y * row[1] + xyz.z * row[2] + w * row[3]; };
+  return {dot(matrix.m0), dot(matrix.m1), dot(matrix.m2)};
+}
+
+Vec normalize(Vec v) {
+  const float len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+  return len > 0.f ? Vec{v.x / len, v.y / len, v.z / len} : v;
+}
+
+template <class Pass, class Arg>
+bool uses(const Pass& pass, Arg arg) {
+  return pass.a == arg || pass.b == arg || pass.c == arg || pass.d == arg;
+}
+
+u32 material_color(const Vec4<float>& c) {
+  auto byte = [](float v) { return static_cast<u32>(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f); };
+  return argb(byte(c.x()), byte(c.y()), byte(c.z()), byte(c.w()));
+}
+
+using ColorPass = TevPass<GXTevColorArg, GX_CC_ZERO>;
+using AlphaPass = TevPass<GXTevAlphaArg, GX_CA_ZERO>;
+
+bool simple_add(const TevOp& op) {
+  return op.op == GX_TEV_ADD && op.bias == GX_TB_ZERO && op.outReg == GX_TEVPREV;
+}
+
+std::optional<u32> constant_rgb(const GXState& state, const TevStage& stage, GXTevColorArg arg) {
+  if (arg == GX_CC_ZERO) {
+    return 0;
+  }
+  if (arg <= GX_CC_C2 && arg % 2 == 0) {
+    // TEV register inputs A/B/C wrap rather than saturate.
+    const auto& reg = state.colorRegs[arg / 2];
+    auto byte = [](float v) { return static_cast<u8>(std::lround(v * 255.f)); };
+    return argb(byte(reg.x()), byte(reg.y()), byte(reg.z()), 0);
+  }
+  if (arg == GX_CC_KONST && stage.kcSel >= GX_TEV_KCSEL_K0 && stage.kcSel <= GX_TEV_KCSEL_K3) {
+    return material_color(state.kcolors[stage.kcSel - GX_TEV_KCSEL_K0]) & 0xffffff;
+  }
+  return std::nullopt;
+}
+
+// PREV + texture * factor. Either operand order is valid. The RGB factor
+// must be independent of PREV, which stage 0 has already overwritten.
+std::optional<GXTevColorArg> additive_factor(const TevStage& stage) {
+  const auto& c = stage.colorPass;
+  if (!simple_add(stage.colorOp) || stage.colorOp.scale != GX_CS_SCALE_1 ||
+      stage.texMapId >= GX_MAX_TEXMAP || stage.texCoordId >= GX_MAX_TEXCOORD ||
+      c.a != GX_CC_ZERO || c.d != GX_CC_CPREV || (c.b != GX_CC_TEXC && c.c != GX_CC_TEXC)) {
+    return std::nullopt;
+  }
+  const auto factor = c.b == GX_CC_TEXC ? c.c : c.b;
+  switch (factor) {
+  case GX_CC_KONST:
+  case GX_CC_ONE:
+  case GX_CC_C0:
+  case GX_CC_C1:
+  case GX_CC_C2:
+    return factor;
+  default:
+    return std::nullopt;
+  }
+}
+
+// Recognize D + mix(A, B, TEXC). Keep both endpoints in draw state so
+// colour animation and item variants share the original texture and mesh.
+std::optional<d3d9::TextureTint> texture_tint(const GXState& state, GXTexMapID map) {
+  if (map == GX_TEXMAP_NULL || state.numTevStages == 0 || state.numTevStages > 2) {
+    return std::nullopt;
+  }
+  const auto& first = state.tevStages[0];
+  if (first.texMapId != map || first.tevSwapTex >= MaxTevSwap || state.tevSwapTable[first.tevSwapTex] ||
+      !simple_add(first.colorOp)) {
+    return std::nullopt;
+  }
+  const auto& next = state.tevStages[1];
+  const bool two = state.numTevStages == 2;
+  // A destination-colour multiply must stay between the comparison's
+  // constant D and saturated D + 1. Approximate the indirect comparison
+  // with a continuous mask. Black edge vertices drive the threshold, not RGB.
+  if (two && state.blendMode == GX_BM_BLEND && state.blendFacSrc == GX_BL_DSTCLR &&
+      state.blendFacDst == GX_BL_ZERO && first.colorOp.scale == GX_CS_DIVIDE_2 &&
+      first.colorPass == ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_KONST} &&
+      next.texMapId < GX_MAX_TEXMAP && next.texCoordId < GX_MAX_TEXCOORD &&
+      next.colorOp.op == GX_TEV_COMP_R8_GT && next.colorOp.outReg == GX_TEVPREV && next.colorOp.clamp &&
+      next.colorPass == ColorPass{GX_CC_TEXC, GX_CC_CPREV, GX_CC_ONE, GX_CC_KONST}) {
+    if (auto floor = constant_rgb(state, next, GX_CC_KONST)) {
+      return d3d9::TextureTint{*floor, 0xffffff, 0};
+    }
+  }
+  if (first.colorOp.scale != GX_CS_SCALE_1) {
+    return std::nullopt;
+  }
+
+  const TevStage* ramp = &first;
+  auto mask = GX_CC_TEXC;
+  u8 diffuseScale = 0;
+  bool useRasterAlpha = false;
+  if (two) {
+    const auto& c = next.colorPass;
+    if (!simple_add(next.colorOp)) {
+      return std::nullopt;
+    }
+    if (first.colorPass == ColorPass{GX_CC_ZERO, GX_CC_RASA, GX_CC_ONE, GX_CC_ZERO} &&
+        first.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_RASA, GX_CA_TEXA, GX_CA_ZERO} &&
+        first.tevSwapRas < MaxTevSwap && state.tevSwapTable[first.tevSwapRas].alpha == GX_CH_ALPHA &&
+        (first.channelId == GX_COLOR0A0 || first.channelId == GX_COLOR0) &&
+        c.a == GX_CC_ZERO && c.c == GX_CC_CPREV && next.colorOp.scale == GX_CS_SCALE_1) {
+      // Some additive layers use raster alpha for RGB and the texture
+      // only for coverage. Sampling its grey mask as RGB creates white seams.
+      ramp = &next;
+      mask = GX_CC_CPREV;
+      useRasterAlpha = true;
+    } else if (first.colorPass == ColorPass{GX_CC_TEXC, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO} &&
+        next.colorOp.scale == GX_CS_SCALE_1) {
+      // J2D can sample first and recolour PREV in a second stage.
+      ramp = &next;
+      mask = GX_CC_CPREV;
+    } else if ((c == ColorPass{GX_CC_ZERO, GX_CC_CPREV, GX_CC_RASC, GX_CC_ZERO} ||
+                c == ColorPass{GX_CC_ZERO, GX_CC_RASC, GX_CC_CPREV, GX_CC_ZERO}) &&
+               next.colorOp.scale <= GX_CS_SCALE_4 && next.tevSwapRas < MaxTevSwap &&
+               !state.tevSwapTable[next.tevSwapRas]) {
+      diffuseScale = static_cast<u8>(1u << next.colorOp.scale);
+    } else if (!additive_factor(next)) {
+      return std::nullopt;
+    }
+  }
+  auto c = ramp->colorPass;
+  if (c.a == GX_CC_ZERO && c.b == mask) {
+    std::swap(c.b, c.c);
+  }
+  if (c.c != mask || (c.a == GX_CC_ZERO && c.b == GX_CC_ZERO)) {
+    return std::nullopt;
+  }
+  // A negative D must be subtracted *after* interpolation. Clamping the
+  // endpoints first washes out dark parts of the mask. Share stage 1 with
+  // the alternative diffuse multiply, never silently discard either.
+  u32 subtract = 0;
+  if (c.d != GX_CC_ZERO) {
+    if (c.d > GX_CC_C2 || c.d % 2 != 0) {
+      return std::nullopt;
+    }
+    const auto& offset = state.colorRegs[c.d / 2];
+    if (offset.x() > 0 || offset.y() > 0 || offset.z() > 0) {
+      return std::nullopt;
+    }
+    subtract = material_color({-offset.x(), -offset.y(), -offset.z(), 0});
+    if (subtract && diffuseScale) {
+      return std::nullopt;
+    }
+  }
+  const auto low = constant_rgb(state, *ramp, c.a);
+  const auto high = constant_rgb(state, *ramp, c.b);
+  if (!low || !high) {
+    return std::nullopt;
+  }
+  return d3d9::TextureTint{*low, *high, diffuseScale, subtract, useRasterAlpha};
+}
+
+bool plain_sample(const GXState& state, const TevStage& stage) {
+  return stage.texMapId < GX_MAX_TEXMAP && stage.texCoordId < GX_MAX_TEXCOORD &&
+         stage.tevSwapTex < MaxTevSwap && !state.tevSwapTable[stage.tevSwapTex] &&
+         stage.indTexMtxId == GX_ITM_OFF && !stage.indTexAddPrev &&
+         stage.indTexWrapS == GX_ITW_OFF && stage.indTexWrapT == GX_ITW_OFF;
+}
+
+std::optional<u32> highlight_rgb(const GXState& state, GXTexMapID map, bool hasRamp) {
+  if (state.numTevStages != 2 || map == GX_TEXMAP_NULL) {
+    return std::nullopt;
+  }
+  const auto& base = state.tevStages[0];
+  const auto& add = state.tevStages[1];
+  const auto factor = additive_factor(add);
+  if (!factor || base.texMapId != map || !simple_add(base.colorOp) || base.colorOp.scale != GX_CS_SCALE_1 ||
+      !base.colorOp.clamp || !add.colorOp.clamp) {
+    return std::nullopt;
+  }
+  const auto& c = base.colorPass;
+  if (!hasRamp && c != ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO} &&
+      c != ColorPass{GX_CC_ZERO, GX_CC_RASC, GX_CC_TEXC, GX_CC_ZERO} &&
+      c != ColorPass{GX_CC_TEXC, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO} &&
+      c != ColorPass{GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_TEXC}) {
+    return std::nullopt;
+  }
+  if (!plain_sample(state, base) || !plain_sample(state, add)) {
+    return std::nullopt;
+  }
+  const auto type = state.tcgs[add.texCoordId].type;
+  if (type != GX_TG_MTX2x4 && type != GX_TG_MTX3x4) {
+    return std::nullopt;
+  }
+  if (*factor == GX_CC_ONE) {
+    return 0xffffff;
+  }
+  if (*factor == GX_CC_KONST && add.kcSel <= GX_TEV_KCSEL_1_8) {
+    const auto byte = static_cast<u32>(std::lround((8 - add.kcSel) * (255.f / 8.f)));
+    return byte * 0x010101;
+  }
+  return constant_rgb(state, add, *factor);
+}
+
+std::optional<u8> konst_alpha(const GXState& state, const TevStage& stage) {
+  if (stage.kaSel <= GX_TEV_KASEL_1_8) {
+    return static_cast<u8>(std::lround((8 - stage.kaSel) * (255.f / 8.f)));
+  }
+  if (stage.kaSel >= GX_TEV_KASEL_K0_R && stage.kaSel <= GX_TEV_KASEL_K3_A) {
+    const u32 selector = stage.kaSel - GX_TEV_KASEL_K0_R;
+    return static_cast<u8>(std::lround(state.kcolors[selector % 4][selector / 4] * 255.f));
+  }
+  return std::nullopt;
+}
+
+// GX alpha = D + mix(A, B, C). With A and D zero we can implement a
+// register * texture fade exactly as a stage state, without animating vertices.
+std::optional<u8> texture_alpha_factor(const GXState& state, GXTexMapID map) {
+  if (state.numTevStages == 0 || state.numTevStages > 2 || map == GX_TEXMAP_NULL) {
+    return std::nullopt;
+  }
+  if (state.numTevStages == 2) {
+    const auto& tail = state.tevStages[1];
+    if (!simple_add(tail.alphaOp) || tail.alphaOp.scale != GX_CS_SCALE_1 ||
+        tail.alphaPass != AlphaPass{GX_CA_APREV, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO}) {
+      return std::nullopt;
+    }
+  }
+  const auto& stage = state.tevStages[0];
+  const auto& op = stage.alphaOp;
+  const auto& a = stage.alphaPass;
+  if (!simple_add(op) || op.scale != GX_CS_SCALE_1 || stage.texMapId != map ||
+      a.a != GX_CA_ZERO || a.d != GX_CA_ZERO || (a.b != GX_CA_TEXA && a.c != GX_CA_TEXA) ||
+      stage.tevSwapTex >= MaxTevSwap || state.tevSwapTable[stage.tevSwapTex].alpha != GX_CH_ALPHA) {
+    return std::nullopt;
+  }
+  const auto factor = a.b == GX_CA_TEXA ? a.c : a.b;
+  if (factor <= GX_CA_A2) {
+    // Signed TEV register inputs to A/B/C wrap to a byte (shader.cpp tev_overflow_f32).
+    return static_cast<u8>(std::lround(state.colorRegs[factor].w() * 255.f));
+  }
+  if (factor == GX_CA_KONST) {
+    return konst_alpha(state, stage);
+  }
+  return std::nullopt;
+}
+
+// The first fixed-function pass is texture * diffuse. Prefer the first RGB
+// sampler over alpha-only inputs. Ignore enabled maps unused by the combiner.
+struct Material {
+  u32 coord = 0;
+  u32 channel = 0;
+  u32 vertexMask = 0;
+  u32 constant = 0xffffffff;
+
+  void select(const GXState& state, GXTexMapID& map) {
+    map = GX_TEXMAP_NULL;
+    bool sampledRGB = false;
+    bool rasterRGB = state.numTevStages == 0;
+    bool rasterAlpha = rasterRGB;
+    for (u32 i = 0; i < state.numTevStages; ++i) {
+      const auto& stage = state.tevStages[i];
+      const auto& c = stage.colorPass;
+      const auto& a = stage.alphaPass;
+      const bool rgb = uses(c, GX_CC_TEXC);
+      if (stage.texMapId < GX_MAX_TEXMAP && stage.texCoordId < GX_MAX_TEXCOORD && !sampledRGB &&
+          (rgb || (map == GX_TEXMAP_NULL && (uses(c, GX_CC_TEXA) || uses(a, GX_CA_TEXA))))) {
+        map = stage.texMapId;
+        coord = stage.texCoordId;
+        sampledRGB = rgb;
+      }
+      if (!rasterRGB && uses(c, GX_CC_RASC)) {
+        channel = stage.channelId == GX_COLOR1A1 || stage.channelId == GX_COLOR1 ? 1 : 0;
+        rasterRGB = true;
+      }
+      rasterAlpha |= uses(a, GX_CA_RASA);
+    }
+    auto choose = [&](u32 idx, u32 mask) {
+      constant &= ~mask;
+      if (state.numChans <= channel || state.colorChannelConfig[idx].matSrc == GX_SRC_VTX) {
+        vertexMask |= mask;
+      } else {
+        constant |= material_color(state.colorChannelState[idx].matColor) & mask;
+      }
+    };
+    if (rasterRGB) {
+      choose(channel, 0x00ffffff);
+    }
+    if (rasterAlpha) {
+      choose(GX_ALPHA0 + channel, 0xff000000);
+    }
+    // Simple flat overlays pass a constant TEV register through D. Resolve
+    // RGB and alpha independently so a fade can tint a sampled image.
+    if (state.numTevStages == 1) {
+      const auto& c = state.tevStages[0].colorPass;
+      const auto& a = state.tevStages[0].alphaPass;
+      if (c.a == GX_CC_ZERO && c.b == GX_CC_ZERO && c.d <= GX_CC_A2) {
+        const auto& reg = state.colorRegs[c.d / 2];
+        const auto rgb = c.d % 2 == 0 ? material_color(reg) : material_color(reg.shuffle<3, 3, 3, 3>());
+        constant = (constant & 0xff000000) | (rgb & 0x00ffffff);
+      }
+      if (a.a == GX_CA_ZERO && a.b == GX_CA_ZERO && a.d <= GX_CA_A2) {
+        constant = (constant & 0x00ffffff) | (material_color(state.colorRegs[a.d]) & 0xff000000);
+      }
+    }
+  }
+};
+
+struct TexGen {
+  TcgConfig config;
+  u32 selector = GX_VA_NULL;
+  bool separate = false;
+
+  Vec generate(const GXState& state, Vec src, float w, u32 mtx) const {
+    if (config.type != GX_TG_SRTG && mtx < GX_IDENTITY) {
+      const u32 slot = mtx / 3;
+      const auto& matrix = slot < MaxPnMtx ? state.pnMtx[slot].pos : state.texMtxs[slot - MaxPnMtx];
+      src = transform(matrix, src, w);
+    }
+    if (config.type != GX_TG_MTX3x4) {
+      src.z = w;
+    }
+    if (config.normalize) {
+      src = normalize(src);
+    }
+    if (config.postMtx >= GX_PTTEXMTX0 && config.postMtx <= GX_PTTEXMTX19) {
+      src = transform(state.ptTexMtxs[(config.postMtx - GX_PTTEXMTX0) / 3], src, w);
+    }
+    return src;
+  }
+
+  void setup(d3d9::TextureStage& stage, const GXState& state, const Layout& layout, u32 coord) {
+    config = state.tcgs[coord];
+    if (config.src == GX_MAX_TEXGENSRC) {
+      config.src = static_cast<GXTexGenSrc>(GX_TG_TEX0 + coord);
+    }
+    for (u32 i = 0; i < layout.active; ++i) {
+      if (layout.attrs[i].attr == GX_VA_TEX0MTXIDX + coord) {
+        selector = layout.attrs[i].offset;
+        break;
+      }
+    }
+    separate = selector == GX_VA_NULL && !config.normalize && config.src >= GX_TG_TEX0 && config.src <= GX_TG_TEX7;
+    if (separate) {
+      // Compose the GX pre/post transforms on the homogeneous basis. The
+      // input [s,t,1,1] keeps scrolling offsets out of the vertex stream.
+      const auto s = generate(state, {1, 0, 0}, 0.f, config.mtx);
+      const auto t = generate(state, {0, 1, 0}, 0.f, config.mtx);
+      const auto b = generate(state, {0, 0, 1}, 1.f, config.mtx);
+      stage.uvTransform = {s.x, t.x, b.x, 0, s.y, t.y, b.y, 0, s.z, t.z, b.z, 0, 0, 0, 0, 1};
+      stage.projectedUV = config.type == GX_TG_MTX3x4;
+    }
+  }
+
+  Vec uv(const GXState& state, const Inputs& inputs, const u8* vertex) const {
+    Vec src = inputs.uv[0];
+    if (config.src >= GX_TG_TEX0 && config.src <= GX_TG_TEX7) {
+      src = inputs.uv[config.src - GX_TG_TEX0];
+    }
+    if (separate) {
+      return src;
+    }
+    src.z = 1.f;
+    switch (config.src) {
+    case GX_TG_POS:
+      src = inputs.pos;
+      break;
+    case GX_TG_NRM:
+      src = inputs.nrm;
+      break;
+    case GX_TG_BINRM:
+      src = inputs.binrm;
+      break;
+    case GX_TG_TANGENT:
+      src = inputs.tangent;
+      break;
+    case GX_TG_COLOR0:
+    case GX_TG_COLOR1: {
+      const auto c = inputs.color[config.src - GX_TG_COLOR0];
+      src = {float((c >> 16) & 255) / 255.f, float((c >> 8) & 255) / 255.f, 1.f};
+      break;
+    }
+    default:
+      break;
+    }
+    // For varying selectors and nonlinear texgen the two-component FVF
+    // approximates projective coordinates by dividing at the vertex.
+    auto tc = generate(state, src, 1.f, selector == GX_VA_NULL ? u32(config.mtx) : vertex[selector]);
+    if (config.type == GX_TG_MTX3x4 && tc.z != 0.f) {
+      tc.x /= tc.z;
+      tc.y /= tc.z;
+    }
+    return tc;
+  }
+};
+
+// Shaded albedo with a moving glint (e.g. eye materials). GX starts with
+// lighting * shade + register, multiplies by albedo, then adds a lit glint.
+// For unlit DX9 retain the three images and their independent UV transforms.
+// Skip the lighting offset and compensating 4x gain. Keep albedo in slot 0.
+bool shaded_highlight(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, const Layout& layout,
+                      TexGen& baseGen, TexGen& highlightGen) {
+  const auto& shade = state.tevStages[0];
+  const auto& base = state.tevStages[1];
+  const auto& add = state.tevStages[2];
+  if (shade.colorPass != ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_C1} ||
+      base.colorPass != ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV, GX_CC_ZERO} ||
+      add.colorPass != ColorPass{GX_CC_ZERO, GX_CC_RASC, GX_CC_TEXC, GX_CC_CPREV} ||
+      shade.colorOp.scale != GX_CS_SCALE_1 || base.colorOp.scale != GX_CS_SCALE_1 ||
+      add.colorOp.scale != GX_CS_SCALE_4 || !simple_add(add.alphaOp) || add.alphaOp.scale != GX_CS_SCALE_1 ||
+      add.alphaPass != AlphaPass{GX_CA_KONST, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO}) {
+    return false;
+  }
+  for (const auto* stage : {&shade, &base, &add}) {
+    if (!simple_add(stage->colorOp) || !plain_sample(state, *stage) ||
+        state.tcgs[stage->texCoordId].type != GX_TG_MTX2x4) {
+      return false;
+    }
+  }
+  const auto alpha = konst_alpha(state, add);
+  TexGen candidate;
+  d3d9::TextureStage albedo;
+  candidate.setup(albedo, state, layout, base.texCoordId);
+  // The third sampler reuses UV0. A different source or a baked transform
+  // would require another vertex coordinate.
+  if (!alpha || !baseGen.separate || !candidate.separate || candidate.config.src != baseGen.config.src) {
+    return false;
+  }
+  draw.highlight = std::make_unique<d3d9::Highlight>();
+  auto& highlight = *draw.highlight;
+  highlight.shade = std::make_unique<d3d9::ShadeMask>();
+  highlight.shade->map = shade.texMapId;
+  highlight.shade->stage = std::move(draw.base);
+  highlight.map = add.texMapId;
+  highlight.rgb = 0xffffff;
+  highlightGen.setup(highlight.stage, state, layout, add.texCoordId);
+  draw.base = std::move(albedo);
+  draw.textureAlphaFactor = *alpha;
+  map = base.texMapId;
+  baseGen = candidate;
+  return true;
+}
+
+bool compare(GXCompare op, u32 v, u32 ref) {
+  switch (op) {
+  case GX_NEVER:
+    return false;
+  case GX_LESS:
+    return v < ref;
+  case GX_EQUAL:
+    return v == ref;
+  case GX_LEQUAL:
+    return v <= ref;
+  case GX_GREATER:
+    return v > ref;
+  case GX_NEQUAL:
+    return v != ref;
+  case GX_GEQUAL:
+    return v >= ref;
+  case GX_ALWAYS:
+    return true;
+  default:
+    return false;
+  }
+}
+
+void alpha_test(d3d9::Draw& draw, const AlphaCompare& test) {
+  if (test.op == GX_AOP_AND && (test.comp1 == GX_ALWAYS || test.comp0 == GX_ALWAYS)) {
+    draw.alphaFunc = test.comp1 == GX_ALWAYS ? test.comp0 : test.comp1;
+    draw.alphaRef = test.comp1 == GX_ALWAYS ? test.ref0 : test.ref1;
+    return;
+  }
+
+  // Prefix counts let us find an exact single comparison or, for disjoint
+  // tests, the one disagreeing on the fewest of the 256 possible byte values.
+  int count[257]{};
+  for (u32 i = 0; i < 256; ++i) {
+    const bool a = compare(test.comp0, i, test.ref0);
+    const bool b = compare(test.comp1, i, test.ref1);
+    const bool pass = test.op == GX_AOP_AND   ? a && b
+                      : test.op == GX_AOP_OR  ? a || b
+                      : test.op == GX_AOP_XOR ? a != b
+                                              : a == b;
+    count[i + 1] = count[i] + int(pass);
+  }
+  int best = 257;
+  auto consider = [&](GXCompare op, u32 ref, int error) {
+    if (error < best) {
+      draw.alphaFunc = op;
+      draw.alphaRef = ref;
+      best = error;
+    }
+  };
+  const int total = count[256];
+  consider(GX_ALWAYS, 0, 256 - total);
+  consider(GX_NEVER, 0, total);
+  for (int i = 0; i < 256 && best != 0; ++i) {
+    const int less = i + total - 2 * count[i];
+    const int equal = 1 + total - 2 * (count[i + 1] - count[i]);
+    consider(GX_LESS, i, less);
+    consider(GX_GEQUAL, i, 256 - less);
+    consider(GX_EQUAL, i, equal);
+    consider(GX_NEQUAL, i, 256 - equal);
+  }
+}
+
+void raster_state(d3d9::Draw& draw, const GXState& state) {
+  std::memcpy(draw.projection.data(), &state.proj, sizeof(state.proj));
+  // GX clip depth is [-w,0]. Match shader_info.cpp's forward-Z branch.
+  for (u32 i = 0; i < 4; ++i) {
+    draw.projection[8 + i] += draw.projection[12 + i];
+  }
+  draw.perspective = state.projType == GX_PERSPECTIVE;
+  const auto& vp = state.renderViewport;
+  draw.x = vp.left;
+  draw.y = vp.top;
+  draw.width = vp.width;
+  draw.height = vp.height;
+  draw.minZ = vp.znear;
+  draw.maxZ = vp.zfar;
+  const auto& sc = state.renderScissor;
+  draw.scissorX = sc.x;
+  draw.scissorY = sc.y;
+  draw.scissorWidth = std::max(sc.width, 0);
+  draw.scissorHeight = std::max(sc.height, 0);
+  draw.cull = state.cullMode;
+  draw.blendMode = state.blendMode;
+  const bool hasAlpha = efb_has_alpha(state.pixelFmt);
+  auto factor = [hasAlpha](GXBlendFactor f) {
+    if (!hasAlpha && f == GX_BL_DSTALPHA) {
+      return GX_BL_ONE;
+    }
+    if (!hasAlpha && f == GX_BL_INVDSTALPHA) {
+      return GX_BL_ZERO;
+    }
+    return f;
+  };
+  draw.srcBlend = factor(state.blendFacSrc);
+  draw.dstBlend = factor(state.blendFacDst);
+  draw.depthFunc = state.depthFunc;
+  draw.depthTest = state.depthCompare;
+  draw.depthWrite = state.depthCompare && state.depthUpdate;
+  draw.colorWrite = state.colorUpdate;
+  draw.alphaWrite = hasAlpha && state.alphaUpdate;
+  alpha_test(draw, state.alphaCompare);
+}
+
+// GX exposes ten slots. Cut only between triangles, in source order, when
+// adding another triangle would exceed the hardware palette. Preserve vertex
+// sharing inside a batch and duplicate only vertices reused across the cut.
+void split_palette(d3d9::MatrixPalette& palette, std::vector<u16>& indices) {
+  static_assert(MaxPnMtx == std::tuple_size_v<decltype(palette.modelView)>);
+  auto source = std::move(palette.vertices);
+  palette.vertices.clear();
+  palette.vertices.reserve(source.size());
+  std::vector<int> emitted(source.size(), -1);
+  std::array<u8, MaxPnMtx> local{};
+  unsigned mask = 0;
+  for (unsigned i = 0; i < indices.size(); i += 3) {
+    unsigned triangle = 0;
+    for (unsigned k = i; k < i + 3; ++k) triangle |= 1u << source[indices[k]].indices[0];
+    if (!mask || std::popcount(mask | triangle) > d3d9::BlendBatch::Capacity) {
+      auto& batch = palette.batches.emplace_back();
+      batch.firstVertex = static_cast<unsigned>(palette.vertices.size());
+      batch.firstIndex = i;
+      mask = 0;
+    }
+    auto& batch = palette.batches.back();
+    for (unsigned k = i; k < i + 3; ++k) {
+      const u16 original = indices[k];
+      auto& output = emitted[original];
+      if (output < static_cast<int>(batch.firstVertex)) {
+        auto v = source[original];
+        const u8 slot = v.indices[0];
+        if (!(mask & (1u << slot))) {
+          mask |= 1u << slot;
+          local[slot] = static_cast<u8>(batch.count);
+          batch.slots[batch.count++] = slot;
+        }
+        v.indices[0] = v.indices[1] = local[slot];
+        output = static_cast<int>(palette.vertices.size());
+        palette.vertices.push_back(v);
+        ++batch.vertexCount;
+      }
+      indices[k] = static_cast<u16>(output - batch.firstVertex);
+    }
+    batch.indexCount += 3;
+  }
+}
+
+bool build_indices(std::vector<u16>& result, GXPrimitive prim, u16 count, Bytes indices) {
+  if (indices.empty()) {
+    result.reserve(prim == GX_TRIANGLES ? count : count * 3u);
+    return dl::expand_triangles(prim, count, [&](u16 a, u16 b, u16 c) {
+      result.push_back(a);
+      result.push_back(b);
+      result.push_back(c);
+    });
+  }
+  if (prim != GX_TRIANGLES || indices.size() % (3 * sizeof(u16)) != 0) {
+    return false;
+  }
+  result.resize(indices.size() / sizeof(u16));
+  std::memcpy(result.data(), indices.data(), indices.size());
+  return std::all_of(result.begin(), result.end(), [&](u16 i) { return i < count; });
+}
+} // namespace
+
+bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, GXPrimitive prim, GXVtxFmt fmt,
+                      u16 vertexCount, Bytes vertices, Bytes indices, bool indexedBlend) noexcept {
+  Layout layout;
+  if (!vertexCount || state.numTevStages > MaxTevStages || !layout.build(state, fmt) ||
+      vertices.size() != vertexCount * layout.stride) {
+    return false;
+  }
+  draw = {};
+  if (!build_indices(draw.indices, prim, vertexCount, indices)) {
+    return false;
+  }
+  raster_state(draw, state);
+  Material material;
+  material.select(state, map);
+  draw.tint = texture_tint(state, map);
+  draw.textureAlphaFactor = texture_alpha_factor(state, map);
+  TexGen texgen;
+  texgen.setup(draw.base, state, layout, material.coord);
+
+  // The PN selector, when present, is always the first FIFO byte. The CP/XF
+  // fallback was already divided by three when the register was loaded.
+  const bool direct = state.vtxDesc[GX_VA_PNMTXIDX] == GX_DIRECT;
+  const u32 slot = direct ? vertices[0] / 3 : state.currentPnMtx;
+  if (slot >= MaxPnMtx) {
+    return false;
+  }
+  // Compact by first reference, independent of slot numbers and matrix
+  // values. Two joints can coincide for a frame and diverge again later.
+  std::array<u8, MaxPnMtx> remap{};
+  unsigned used = 1;
+  if (direct) {
+    remap.fill(0xff);
+    remap[slot] = 0;
+    for (u32 i = 1; i < vertexCount; ++i) {
+      const auto pn = vertices[i * layout.stride] / 3u;
+      if (pn >= MaxPnMtx) return false;
+      if (remap[pn] == 0xff) remap[pn] = static_cast<u8>(used++);
+    }
+  }
+  const bool mixed = used > 1;
+  if (!mixed) {
+    std::memcpy(draw.modelView.data(), &state.pnMtx[slot].pos, sizeof(Matrix));
+  } else if (indexedBlend && draw.perspective) {
+    draw.palette = std::make_unique<d3d9::MatrixPalette>();
+    draw.palette->count = used;
+    for (u32 pn = 0; pn < MaxPnMtx; ++pn) {
+      if (remap[pn] == 0xff) continue;
+      auto& matrix = draw.palette->modelView[remap[pn]];
+      matrix = d3d9::Identity;
+      std::memcpy(matrix.data(), &state.pnMtx[pn].pos, sizeof(Matrix));
+    }
+  }
+
+  TexGen highlightGen;
+  if (state.numTevStages == 3) {
+    shaded_highlight(draw, map, state, layout, texgen, highlightGen);
+  } else if (const auto rgb = highlight_rgb(state, map, draw.tint.has_value())) {
+    const auto& add = state.tevStages[1];
+    draw.highlight = std::make_unique<d3d9::Highlight>();
+    draw.highlight->map = add.texMapId;
+    draw.highlight->rgb = *rgb;
+    highlightGen.setup(draw.highlight->stage, state, layout, add.texCoordId);
+  }
+  if (draw.palette) {
+    draw.palette->vertices.reserve(vertexCount);
+  } else if (draw.highlight) {
+    draw.highlight->vertices.reserve(vertexCount);
+  } else {
+    draw.vertices.reserve(vertexCount);
+  }
+  for (u32 i = 0; i < vertexCount; ++i) {
+    const u8* vertex = vertices.data() + i * layout.stride;
+    Inputs inputs;
+    if (!inputs.load(state, layout, vertex)) {
+      return false;
+    }
+    const auto uv = texgen.uv(state, inputs, vertex);
+    // Generate both sets from the original GX inputs, before mixed PN
+    // matrices can change the position or normal used by the second map.
+    const auto secondary = draw.highlight ? highlightGen.uv(state, inputs, vertex) : Vec{};
+    const u32 color = (inputs.color[material.channel] & material.vertexMask) | material.constant;
+    if (draw.palette) {
+      const u8 index = remap[vertex[0] / 3];
+      // The implicit weight is zero. Both reads address a valid matrix.
+      draw.palette->vertices.push_back({inputs.pos.x, inputs.pos.y, inputs.pos.z, 1.f, {index, index, 0, 0},
+                                        inputs.nrm.x, inputs.nrm.y, inputs.nrm.z, color, uv.x, uv.y,
+                                        secondary.x, secondary.y});
+      continue;
+    }
+    if (mixed) {
+      // CPU fallback for native devices and orthographic draws.
+      const u32 pn = vertex[0] / 3;
+      inputs.pos = transform(state.pnMtx[pn].pos, inputs.pos, 1.f);
+      inputs.nrm = normalize(transform(state.pnMtx[pn].nrm, inputs.nrm, 0.f));
+    }
+    const d3d9::Vertex base{inputs.pos.x, inputs.pos.y, inputs.pos.z, inputs.nrm.x, inputs.nrm.y, inputs.nrm.z,
+                            color, uv.x, uv.y};
+    if (draw.highlight) {
+      draw.highlight->vertices.push_back({base, secondary.x, secondary.y});
+    } else {
+      draw.vertices.push_back(base);
+    }
+  }
+  if (draw.palette && used > d3d9::BlendBatch::Capacity) {
+    split_palette(*draw.palette, draw.indices);
+  }
+  return true;
+}
+} // namespace aurora::gx

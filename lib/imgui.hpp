@@ -1,5 +1,11 @@
 #pragma once
 
+#ifdef AURORA_D3D9
+namespace aurora::imgui {
+void render_d3d9() noexcept;
+}
+#endif
+
 #include <aurora/event.h>
 
 #include <memory>

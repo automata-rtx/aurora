@@ -1,0 +1,555 @@
+#include "backend.hpp"
+#include "texture.hpp"
+#include "../logging.hpp"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d9.h>
+#include <DirectXMath.h>
+#include <wrl/client.h>
+
+#include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_video.h>
+#include <dolphin/gx/GXEnum.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <unordered_map>
+#include <utility>
+
+namespace aurora::d3d9 {
+namespace {
+using Microsoft::WRL::ComPtr;
+constexpr Module Log{"d3d9"};
+
+struct CachedTexture {
+  std::weak_ptr<const Texture> source;
+  ComPtr<IDirect3DTexture9> image;
+};
+
+// The FIFO consumer alone appends draws. Its drain barrier publishes the complete list
+// before the window thread touches it. Only the window thread touches COM resources.
+std::vector<Draw> s_draws;
+bool s_offscreen{};
+HMODULE s_module{};
+ComPtr<IDirect3D9Ex> s_api;
+ComPtr<IDirect3DDevice9Ex> s_device;
+std::unordered_map<const Texture*, CachedTexture> s_textures;
+D3DPRESENT_PARAMETERS s_params{};
+bool s_vsync{}, s_reset{}, s_inScene{};
+bool s_indexedBlend{};
+Matrix s_view{Identity};
+unsigned s_errors{};
+
+bool check(HRESULT hr, const char* operation) noexcept {
+  if (SUCCEEDED(hr)) {
+    return true;
+  }
+  if (s_errors < 10) {
+    Log.error("{} failed (0x{:08x})", operation, static_cast<uint32_t>(hr));
+    ++s_errors;
+  }
+  return false;
+}
+
+DWORD interval() noexcept { return s_vsync ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE; }
+
+bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
+  // Both system D3D9 and app-local Remix expose the ordinary Ex factory. The SDK
+  // factory would disable conversion of these native fixed-function draws.
+  s_module = LoadLibraryExW(L"d3d9.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!s_module) {
+    Log.error("Cannot load d3d9.dll (Win32 error {})", GetLastError());
+    return false;
+  }
+  char path[32768]{};
+  GetModuleFileNameA(s_module, path, sizeof(path));
+  const bool remix = GetProcAddress(s_module, "remixapi_InitializeLibrary") != nullptr;
+  Log.info("Loaded {} (Remix export {}, SDK disconnected)", path, remix);
+  const auto create = reinterpret_cast<decltype(&Direct3DCreate9Ex)>(GetProcAddress(s_module, "Direct3DCreate9Ex"));
+  if (!create) {
+    Log.error("Direct3DCreate9Ex unavailable");
+    return false;
+  }
+  if (!check(create(D3D_SDK_VERSION, &s_api), "Direct3DCreate9Ex")) {
+    return false;
+  }
+
+  s_params.BackBufferWidth = width;
+  s_params.BackBufferHeight = height;
+  s_params.BackBufferFormat = D3DFMT_A8R8G8B8;
+  s_params.BackBufferCount = 1;
+  s_params.SwapEffect = D3DSWAPEFFECT_DISCARD;
+  s_params.hDeviceWindow = hwnd;
+  s_params.Windowed = TRUE;
+  s_params.EnableAutoDepthStencil = TRUE;
+  s_params.AutoDepthStencilFormat = D3DFMT_D24S8;
+  s_params.PresentationInterval = interval();
+  // The presentation parameters are in/out. Keep our requested size and format for
+  // viewport mapping and later resets, independent of driver writes to the struct.
+  auto params = s_params;
+  if (!check(s_api->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
+                                   D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE, &params, nullptr,
+                                   &s_device),
+             "CreateDeviceEx")) {
+    return false;
+  }
+  D3DADAPTER_IDENTIFIER9 adapter{};
+  D3DCAPS9 caps{};
+  s_indexedBlend = remix && SUCCEEDED(s_device->GetDeviceCaps(&caps)) &&
+                   caps.MaxVertexBlendMatrices >= 2 && caps.MaxVertexBlendMatrixIndex >= BlendBatch::Capacity - 1 &&
+                   (caps.DeclTypes & D3DDTCAPS_UBYTE4);
+  Log.info("Indexed GX matrix blending {}", s_indexedBlend);
+  s_api->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &adapter);
+  Log.info("D3D9Ex fixed-function renderer on {} ({}x{}, vsync {})", adapter.Description, width, height, s_vsync);
+  return true;
+}
+
+void full_viewport() noexcept {
+  const D3DVIEWPORT9 viewport{0, 0, s_params.BackBufferWidth, s_params.BackBufferHeight, 0.f, 1.f};
+  s_device->SetViewport(&viewport);
+  s_device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+}
+
+} // namespace
+
+IDirect3DTexture9* upload_rgba(std::span<const uint8_t> pixels, uint32_t width, uint32_t height) noexcept {
+  if (!active() || !width || !height || size_t(width) * height > pixels.size() / 4) {
+    return nullptr;
+  }
+  ComPtr<IDirect3DTexture9> image;
+  if (!check(s_device->CreateTexture(width, height, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &image,
+                                     nullptr),
+             "CreateTexture")) {
+    return nullptr;
+  }
+  D3DLOCKED_RECT rect{};
+  // This is the first and only upload to a fresh texture. DISCARD can rename
+  // the buffer before Remix hashes the original slice, aliasing unrelated images.
+  if (!check(image->LockRect(0, &rect, nullptr, 0), "LockRect")) {
+    return nullptr;
+  }
+  const auto* rgba = pixels.data();
+  for (uint32_t y = 0; y < height; ++y) {
+    auto* row = static_cast<uint8_t*>(rect.pBits) + size_t(y) * rect.Pitch;
+    for (uint32_t x = 0; x < width; ++x, rgba += 4, row += 4) {
+      row[0] = rgba[2];
+      row[1] = rgba[1];
+      row[2] = rgba[0];
+      row[3] = rgba[3];
+    }
+  }
+  if (!check(image->UnlockRect(0), "UnlockRect")) {
+    return nullptr;
+  }
+  return image.Detach();
+}
+
+namespace {
+IDirect3DTexture9* texture_for(const std::shared_ptr<const Texture>& source) noexcept {
+  if (!source) {
+    return nullptr;
+  }
+  auto& entry = s_textures[source.get()];
+  if (entry.source.lock() != source) {
+    entry.image.Attach(upload_rgba(source->rgba, source->width, source->height));
+    entry.source = source;
+  }
+  return entry.image.Get();
+}
+
+// Work in D3D row-vector convention after this one transpose. J3D supplies
+// view * model, so world = modelView * inverse(view) in D3D convention.
+DirectX::XMMATRIX to_d3d(const Matrix& matrix) noexcept {
+  return DirectX::XMMatrixTranspose(DirectX::XMMATRIX(matrix.data()));
+}
+
+void transform(D3DTRANSFORMSTATETYPE slot, const DirectX::XMMATRIX& matrix) noexcept {
+  DirectX::XMFLOAT4X4 out;
+  DirectX::XMStoreFloat4x4(&out, matrix);
+  const auto d3d = std::bit_cast<D3DMATRIX>(out);
+  s_device->SetTransform(slot, &d3d);
+}
+
+bool set_viewport(const Draw& draw, Matrix& projection) noexcept {
+  const auto width = s_params.BackBufferWidth;
+  const auto height = s_params.BackBufferHeight;
+  const auto clip = [](int64_t coord, UINT limit) { return static_cast<LONG>(std::clamp<int64_t>(coord, 0, limit)); };
+  const RECT scissor{clip(draw.scissorX, width), clip(draw.scissorY, height),
+                     clip(int64_t(draw.scissorX) + draw.scissorWidth, width),
+                     clip(int64_t(draw.scissorY) + draw.scissorHeight, height)};
+  if (scissor.left >= scissor.right || scissor.top >= scissor.bottom || !std::isfinite(draw.x) ||
+      !std::isfinite(draw.y) || !std::isfinite(draw.width) || !std::isfinite(draw.height) ||
+      !std::isfinite(draw.minZ) || !std::isfinite(draw.maxZ)) {
+    return false;
+  }
+  const auto pixel = [](float coord, UINT limit) {
+    return static_cast<DWORD>(std::clamp(std::round(coord), 0.f, static_cast<float>(limit)));
+  };
+  const auto x = pixel(draw.x, width), y = pixel(draw.y, height);
+  const auto right = pixel(draw.x + draw.width, width), bottom = pixel(draw.y + draw.height, height);
+  if (right <= x || bottom <= y) {
+    return false;
+  }
+  const D3DVIEWPORT9 viewport{
+      x, y, right - x, bottom - y, std::clamp(draw.minZ, 0.f, 1.f), std::clamp(draw.maxZ, 0.f, 1.f)};
+  // GX viewports may extend beyond the target. Preserve their scale and offset when
+  // restricting D3D's viewport to the backbuffer. Align 2D draws to D3D9 pixel centres.
+  const float offset = draw.perspective ? 0.f : -0.5f;
+  const float sx = draw.width / viewport.Width, sy = draw.height / viewport.Height;
+  const float tx = 2.f * (draw.x + offset - x) / viewport.Width + sx - 1.f;
+  const float ty = 1.f - sy - 2.f * (draw.y + offset - y) / viewport.Height;
+  for (unsigned i = 0; i < 4; ++i) {
+    projection[i] = sx * projection[i] + tx * projection[12 + i];
+    projection[4 + i] = sy * projection[4 + i] + ty * projection[12 + i];
+  }
+  return check(s_device->SetViewport(&viewport), "SetViewport") &&
+         check(s_device->SetScissorRect(&scissor), "SetScissorRect");
+}
+
+D3DBLEND blend_factor(uint32_t factor, bool source) noexcept {
+  switch (factor) {
+  case GX_BL_ZERO:
+    return D3DBLEND_ZERO;
+  case GX_BL_SRCCLR:
+    return source ? D3DBLEND_DESTCOLOR : D3DBLEND_SRCCOLOR;
+  case GX_BL_INVSRCCLR:
+    return source ? D3DBLEND_INVDESTCOLOR : D3DBLEND_INVSRCCOLOR;
+  case GX_BL_SRCALPHA:
+    return D3DBLEND_SRCALPHA;
+  case GX_BL_INVSRCALPHA:
+    return D3DBLEND_INVSRCALPHA;
+  case GX_BL_DSTALPHA:
+    return D3DBLEND_DESTALPHA;
+  case GX_BL_INVDSTALPHA:
+    return D3DBLEND_INVDESTALPHA;
+  default:
+    return D3DBLEND_ONE;
+  }
+}
+
+D3DTEXTUREADDRESS address(uint32_t wrap) noexcept {
+  return wrap == GX_REPEAT ? D3DTADDRESS_WRAP : wrap == GX_MIRROR ? D3DTADDRESS_MIRROR : D3DTADDRESS_CLAMP;
+}
+
+void set_sampler(DWORD index, const TextureStage& stage) noexcept {
+  auto* d = s_device.Get();
+  d->SetSamplerState(index, D3DSAMP_ADDRESSU, address(stage.wrapS));
+  d->SetSamplerState(index, D3DSAMP_ADDRESSV, address(stage.wrapT));
+  d->SetSamplerState(index, D3DSAMP_MINFILTER, stage.linear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+  d->SetSamplerState(index, D3DSAMP_MAGFILTER, stage.linear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+  transform(static_cast<D3DTRANSFORMSTATETYPE>(D3DTS_TEXTURE0 + index), to_d3d(stage.uvTransform));
+  d->SetTextureStageState(index, D3DTSS_TEXTURETRANSFORMFLAGS,
+                          stage.projectedUV ? D3DTTFF_COUNT3 | D3DTTFF_PROJECTED : D3DTTFF_COUNT2);
+}
+
+bool has_modifier(const Draw& draw) noexcept {
+  return draw.tint && (draw.tint->diffuseScale || draw.tint->subtract);
+}
+
+void disable_stage(DWORD index) noexcept {
+  s_device->SetTextureStageState(index, D3DTSS_COLOROP, D3DTOP_DISABLE);
+  s_device->SetTextureStageState(index, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+}
+
+bool set_material(const Draw& draw) noexcept {
+  auto* d = s_device.Get();
+  d->SetRenderState(D3DRS_CULLMODE, draw.cull == GX_CULL_FRONT  ? D3DCULL_CW
+                                    : draw.cull == GX_CULL_BACK ? D3DCULL_CCW
+                                                                : D3DCULL_NONE);
+  // GXCompare and D3DCMPFUNC have the same ordering, starting at zero and one respectively.
+  static_assert(GX_NEVER == 0 && GX_ALWAYS + 1 == D3DCMP_ALWAYS);
+  d->SetRenderState(D3DRS_ZENABLE, draw.depthTest);
+  d->SetRenderState(D3DRS_ZWRITEENABLE, draw.depthTest && draw.depthWrite);
+  d->SetRenderState(D3DRS_ZFUNC, draw.depthFunc + 1);
+  d->SetRenderState(D3DRS_ALPHATESTENABLE, draw.alphaFunc != GX_ALWAYS);
+  d->SetRenderState(D3DRS_ALPHAFUNC, draw.alphaFunc + 1);
+  d->SetRenderState(D3DRS_ALPHAREF, draw.alphaRef);
+  constexpr DWORD rgb = D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE;
+  d->SetRenderState(D3DRS_COLORWRITEENABLE,
+                    (draw.colorWrite ? rgb : 0) | (draw.alphaWrite ? D3DCOLORWRITEENABLE_ALPHA : 0));
+  const bool subtract = draw.blendMode == GX_BM_SUBTRACT;
+  d->SetRenderState(D3DRS_ALPHABLENDENABLE, draw.blendMode == GX_BM_BLEND || subtract);
+  d->SetRenderState(D3DRS_BLENDOP, subtract ? D3DBLENDOP_REVSUBTRACT : D3DBLENDOP_ADD);
+  d->SetRenderState(D3DRS_SRCBLEND, subtract ? D3DBLEND_ONE : blend_factor(draw.srcBlend, true));
+  d->SetRenderState(D3DRS_DESTBLEND, subtract ? D3DBLEND_ONE : blend_factor(draw.dstBlend, false));
+
+  auto* image = texture_for(draw.base.texture);
+  if (draw.base.texture && !image) {
+    return false;
+  }
+  d->SetTexture(0, image);
+  const auto& tint = draw.tint;
+  const bool ramp = tint && tint->low != 0;
+  const DWORD rgbFactor = tint ? (ramp ? tint->low : tint->high) : 0xffffff;
+  if (tint || draw.textureAlphaFactor) {
+    d->SetRenderState(D3DRS_TEXTUREFACTOR, (DWORD(draw.textureAlphaFactor.value_or(255)) << 24) | rgbFactor);
+  }
+  // LERP computes arg0 * arg1 + (1 - arg0) * arg2, independently per channel.
+  // A black low endpoint reduces to a plain TFACTOR * TEXTURE modulation.
+  if (ramp) {
+    d->SetTextureStageState(0, D3DTSS_COLORARG0, D3DTA_TEXTURE);
+    d->SetTextureStageState(0, D3DTSS_CONSTANT, 0xff000000 | tint->high);
+  }
+  d->SetTextureStageState(0, D3DTSS_COLORARG1, ramp ? D3DTA_CONSTANT : tint ? D3DTA_TFACTOR : D3DTA_DIFFUSE);
+  const DWORD mask = tint && tint->useRasterAlpha ? D3DTA_DIFFUSE | D3DTA_ALPHAREPLICATE : D3DTA_TEXTURE;
+  d->SetTextureStageState(0, D3DTSS_COLORARG2, ramp ? D3DTA_TFACTOR : mask);
+  d->SetTextureStageState(0, D3DTSS_COLOROP, ramp ? D3DTOP_LERP : image ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
+  d->SetTextureStageState(0, D3DTSS_ALPHAARG1, draw.textureAlphaFactor ? D3DTA_TFACTOR : D3DTA_DIFFUSE);
+  const auto* shade = draw.highlight ? draw.highlight->shade.get() : nullptr;
+  // Shaded highlights output KONST alpha independently of all three images.
+  d->SetTextureStageState(0, D3DTSS_ALPHAOP, image && !shade ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
+  if (has_modifier(draw)) {
+    const auto scale = tint->diffuseScale;
+    d->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+    if (tint->subtract) {
+      d->SetTextureStageState(1, D3DTSS_CONSTANT, 0xff000000 | tint->subtract);
+      d->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_CONSTANT);
+      d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SUBTRACT);
+    } else {
+      d->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+      d->SetTextureStageState(1, D3DTSS_COLOROP,
+                              scale == 4 ? D3DTOP_MODULATE4X : scale == 2 ? D3DTOP_MODULATE2X : D3DTOP_MODULATE);
+    }
+    d->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+    d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+  }
+  if (image) {
+    set_sampler(0, draw.base);
+  }
+  if (draw.highlight) {
+    const auto& highlight = *draw.highlight;
+    bool shaded = false;
+    if (shade) {
+      if (auto* maskImage = texture_for(shade->stage.texture)) {
+        d->SetTexture(1, maskImage);
+        set_sampler(1, shade->stage);
+        d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 0);
+        d->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+        d->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TEXTURE);
+        d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        d->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+        d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        shaded = true;
+      }
+    }
+    if (auto* second = texture_for(highlight.stage.texture)) {
+      // Finish the signed base offset before adding the tinted sample.
+      // MULTIPLYADD is arg1 * arg2 + arg0. Only the RGB combiner changes.
+      const DWORD index = shaded || has_modifier(draw) ? 2 : 1;
+      d->SetTexture(index, second);
+      set_sampler(index, highlight.stage);
+      d->SetTextureStageState(index, D3DTSS_TEXCOORDINDEX, 1);
+      d->SetTextureStageState(index, D3DTSS_CONSTANT, 0xff000000 | highlight.rgb);
+      d->SetTextureStageState(index, D3DTSS_COLORARG0, D3DTA_CURRENT);
+      d->SetTextureStageState(index, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+      d->SetTextureStageState(index, D3DTSS_COLORARG2, D3DTA_CONSTANT);
+      d->SetTextureStageState(index, D3DTSS_COLOROP, D3DTOP_MULTIPLYADD);
+      d->SetTextureStageState(index, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+      d->SetTextureStageState(index, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    }
+  }
+  return true;
+}
+} // namespace
+
+bool initialize(SDL_Window* window, bool vsync) noexcept {
+  const auto hwnd = static_cast<HWND>(
+      SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+  int width{}, height{};
+  if (!hwnd || !SDL_GetWindowSizeInPixels(window, &width, &height)) {
+    Log.error("Cannot resolve SDL window for D3D9Ex");
+    return false;
+  }
+  s_vsync = vsync;
+  if (!create_device(hwnd, std::max(width, 1), std::max(height, 1))) {
+    shutdown();
+    return false;
+  }
+  return true;
+}
+
+bool active() noexcept { return s_device.Get() != nullptr; }
+bool indexed_blending() noexcept { return s_indexedBlend; }
+IDirect3DDevice9Ex* device() noexcept { return s_device.Get(); }
+void set_vsync(bool vsync) noexcept { s_vsync = vsync; }
+void set_view(const Matrix& view) noexcept { s_view = view; }
+void enqueue(Draw&& draw) noexcept { s_draws.emplace_back(std::move(draw)); }
+bool offscreen() noexcept { return s_offscreen; }
+void set_offscreen(bool enabled) noexcept { s_offscreen = enabled; }
+
+bool begin_frame(uint32_t width, uint32_t height) noexcept {
+  if (!active() || !width || !height || s_inScene) {
+    return false;
+  }
+  if (s_reset || width != s_params.BackBufferWidth || height != s_params.BackBufferHeight ||
+      interval() != s_params.PresentationInterval) {
+    // No outstanding backbuffer or depth surface references. Ex preserves ordinary
+    // default-pool textures and UI buffers across a same-device reset.
+    s_params.BackBufferWidth = width;
+    s_params.BackBufferHeight = height;
+    s_params.PresentationInterval = interval();
+    auto params = s_params;
+    if (!check(s_device->ResetEx(&params, nullptr), "ResetEx")) {
+      s_reset = true;
+      return false;
+    }
+    s_reset = false;
+    Log.info("Reset D3D9Ex to {}x{}, vsync {}", width, height, s_vsync);
+  }
+  full_viewport();
+  if (!check(s_device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000, 1.f, 0), "Clear") ||
+      !check(s_device->BeginScene(), "BeginScene")) {
+    s_reset = true;
+    return false;
+  }
+  s_inScene = true;
+  return true;
+}
+
+void replay() noexcept {
+  // Release expired revisions on UI-only frames too. A failed upload can retry
+  // next frame without repeating the same allocation for every use this frame.
+  std::erase_if(s_textures, [](const auto& pair) { return !pair.second.image || pair.second.source.expired(); });
+  if (!s_inScene || s_draws.empty()) {
+    s_draws.clear();
+    return;
+  }
+  auto* d = s_device.Get();
+  static_assert(sizeof(Vertex) == 36 && sizeof(HighlightVertex) == 44);
+  d->SetVertexShader(nullptr);
+  d->SetPixelShader(nullptr);
+  constexpr DWORD vertexFormat = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE;
+  constexpr DWORD blendFormat = D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_NORMAL | D3DFVF_DIFFUSE;
+  static_assert(sizeof(BlendVertex) == 52 && offsetof(BlendVertex, indices) == 16 &&
+                offsetof(BlendVertex, nx) == 20 && offsetof(BlendVertex, u) == 36);
+  DWORD currentFormat = 0;
+  bool blending = false;
+  const auto set_blending = [&](bool enable) {
+    d->SetRenderState(D3DRS_VERTEXBLEND, enable ? D3DVBF_1WEIGHTS : D3DVBF_DISABLE);
+    d->SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, enable);
+    blending = enable;
+  };
+  set_blending(false);
+  d->SetRenderState(D3DRS_LIGHTING, FALSE);
+  d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+  d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+  d->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+  d->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+  d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+  d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_TEXTURE);
+  disable_stage(3);
+  disable_stage(2);
+  disable_stage(1);
+  for (DWORD index = 0; index < 3; ++index) {
+    d->SetSamplerState(index, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+  }
+
+  const auto identity = DirectX::XMMatrixIdentity();
+  auto view = to_d3d(s_view);
+  auto inverseView = DirectX::XMMatrixInverse(nullptr, view);
+  if (DirectX::XMMatrixIsNaN(inverseView) || DirectX::XMMatrixIsInfinite(inverseView)) {
+    view = inverseView = identity;
+  }
+  for (const auto& draw : s_draws) {
+    const auto count = draw.vertex_count();
+    if (draw.cull == GX_CULL_ALL || draw.indices.empty() || draw.indices.size() % 3 != 0 || !count ||
+        (!draw.palette && count > 65536) || *std::max_element(draw.indices.begin(), draw.indices.end()) >= count) {
+      continue;
+    }
+    auto projection = draw.projection;
+    if (!set_viewport(draw, projection)) {
+      continue;
+    }
+    const DWORD format = (draw.palette ? blendFormat : vertexFormat) | (draw.highlight ? D3DFVF_TEX2 : D3DFVF_TEX1);
+    if (format != currentFormat) {
+      if (!check(d->SetFVF(format), "SetFVF")) continue;
+      currentFormat = format;
+    }
+    if (!set_material(draw)) continue;
+    if (blending != bool(draw.palette)) set_blending(bool(draw.palette));
+    transform(D3DTS_VIEW, draw.perspective ? view : identity);
+    transform(D3DTS_PROJECTION, to_d3d(projection));
+    const auto submit = [&](const void* data, UINT stride, UINT vertices, UINT first, UINT indices) {
+      check(d->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, vertices, indices / 3, draw.indices.data() + first,
+                                      D3DFMT_INDEX16, data, stride), "DrawIndexedPrimitiveUP");
+    };
+    const UINT indexCount = static_cast<UINT>(draw.indices.size());
+    if (draw.palette) {
+      const auto& palette = *draw.palette;
+      const auto setBone = [&](unsigned index, unsigned slot) {
+        transform(D3DTS_WORLDMATRIX(index), DirectX::XMMatrixMultiply(to_d3d(palette.modelView[slot]), inverseView));
+      };
+      if (palette.batches.empty()) {
+        for (unsigned i = 0; i < palette.count; ++i) setBone(i, i);
+        submit(palette.vertices.data(), sizeof(BlendVertex), static_cast<UINT>(count), 0, indexCount);
+      } else {
+        for (const auto& batch : palette.batches) {
+          for (unsigned i = 0; i < batch.count; ++i) setBone(i, batch.slots[i]);
+          submit(palette.vertices.data() + batch.firstVertex, sizeof(BlendVertex), batch.vertexCount,
+                 batch.firstIndex, batch.indexCount);
+        }
+      }
+    } else {
+      const auto mv = to_d3d(draw.modelView);
+      transform(D3DTS_WORLD, draw.perspective ? DirectX::XMMatrixMultiply(mv, inverseView) : mv);
+      if (draw.highlight) {
+        submit(draw.highlight->vertices.data(), sizeof(HighlightVertex), static_cast<UINT>(count), 0, indexCount);
+      } else {
+        submit(draw.vertices.data(), sizeof(Vertex), static_cast<UINT>(count), 0, indexCount);
+      }
+    }
+    if (draw.highlight) {
+      const DWORD last = draw.highlight->shade || has_modifier(draw) ? 2 : 1;
+      for (DWORD index = 1; index <= last; ++index) {
+        disable_stage(index);
+        d->SetTexture(index, nullptr);
+        d->SetTextureStageState(index, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+        d->SetTextureStageState(index, D3DTSS_TEXCOORDINDEX, index);
+      }
+    } else if (has_modifier(draw)) {
+      disable_stage(1);
+    }
+  }
+  if (blending) set_blending(false);
+  d->SetFVF(vertexFormat | D3DFVF_TEX1);
+  d->SetTexture(0, nullptr);
+  d->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+  d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
+  full_viewport();
+  s_draws.clear();
+}
+
+void end_frame() noexcept {
+  if (!s_inScene) {
+    return;
+  }
+  s_inScene = false;
+  if (!check(s_device->EndScene(), "EndScene")) {
+    s_reset = true;
+    return;
+  }
+  const HRESULT hr = s_device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0);
+  s_reset = !check(hr, "PresentEx") || hr == S_PRESENT_MODE_CHANGED;
+}
+
+void shutdown() noexcept {
+  if (s_inScene) {
+    s_device->EndScene();
+  }
+  s_draws.clear();
+  s_textures.clear();
+  s_device.Reset();
+  s_api.Reset();
+  if (s_module) {
+    FreeLibrary(std::exchange(s_module, nullptr));
+  }
+  s_params = {};
+  s_view = Identity;
+  s_offscreen = s_inScene = s_reset = s_indexedBlend = false;
+  s_errors = 0;
+}
+} // namespace aurora::d3d9

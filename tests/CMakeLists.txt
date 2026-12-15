@@ -90,6 +90,9 @@ if (AURORA_ENABLE_GX)
     gx_dl_test.cpp
   )
 
+  if (AURORA_ENABLE_D3D9)
+    target_sources(gx_fifo_tests PRIVATE gx_d3d9_decode_test.cpp ../lib/gx/d3d9_decode.cpp)
+  endif ()
   target_include_directories(gx_fifo_tests PRIVATE
     ../include
     ../lib
@@ -110,6 +113,8 @@ if (AURORA_ENABLE_GX)
     ${AURORA_SDL3_TARGET}
   )
 
+  # Discovery runs the executable immediately after linking, before CTest sets its environment.
+  aurora_copy_runtime_dlls(gx_fifo_tests)
   gtest_discover_tests(gx_fifo_tests)
 
   add_executable(gx_texture_cache_tests
@@ -169,12 +174,17 @@ if (AURORA_ENABLE_GX)
     Tracy::TracyClient
     ${AURORA_SDL3_TARGET}
   )
+  aurora_copy_runtime_dlls(render_worker_tests)
   gtest_discover_tests(render_worker_tests)
 
   add_executable(gfx_recording_tests
     gfx_recording_test.cpp
     render_target_layout_test.cpp
   )
+  if (AURORA_ENABLE_D3D9)
+    target_sources(gfx_recording_tests PRIVATE d3d9_texture_test.cpp)
+    target_link_libraries(gfx_recording_tests PRIVATE absl::flat_hash_map)
+  endif ()
   target_include_directories(gfx_recording_tests PRIVATE
     ../include
     ../lib

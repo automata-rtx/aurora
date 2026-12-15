@@ -1,5 +1,8 @@
 #include <aurora/aurora.h>
 #include <aurora/time.hpp>
+#ifdef AURORA_D3D9
+#include "d3d9/backend.hpp"
+#endif
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/resources.hpp"
@@ -95,6 +98,18 @@ constexpr std::array<AuroraBackend, 0> PreferredBackendOrder{};
 #endif
 
 bool g_initialFrame = false;
+#ifdef AURORA_D3D9
+// Only an explicit request may select D3D9. Never change Auto or its fallback order.
+constexpr auto AvailableBackends = [] {
+  std::array<AuroraBackend, PreferredBackendOrder.size() + 1> result{};
+  std::copy(PreferredBackendOrder.begin(), PreferredBackendOrder.end(), result.begin());
+  result.back() = BACKEND_D3D9;
+  return result;
+}();
+uint32_t s_width{}, s_height{};
+#else
+constexpr auto& AvailableBackends = PreferredBackendOrder;
+#endif
 
 AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexcept {
   g_config = config;
@@ -137,6 +152,15 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   AuroraBackend selectedBackend = config.desiredBackend;
   bool windowCreated = false;
   if (selectedBackend != BACKEND_AUTO && window::create_window(selectedBackend)) {
+#ifdef AURORA_D3D9
+    if (selectedBackend == BACKEND_D3D9) {
+      windowCreated = d3d9::initialize(window::get_sdl_window(), config.vsync);
+      if (!windowCreated) {
+        Log.error("D3D9Ex initialization failed, falling back to Auto");
+        window::destroy_window();
+      }
+    } else
+#endif
     if (webgpu::initialize(selectedBackend, config.allowCpuAdapter)) {
       windowCreated = true;
     } else {
@@ -162,7 +186,7 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   AURORA_ASSERT(windowCreated, "Error creating window: {}", SDL_GetError());
 
   // Initialize SDL_Renderer for ImGui when we can't use a Dawn backend
-  if (webgpu::g_backendType == wgpu::BackendType::Null) {
+  if (selectedBackend != BACKEND_D3D9 && webgpu::g_backendType == wgpu::BackendType::Null) {
     AURORA_ASSERT(window::create_renderer(), "Failed to initialize SDL renderer: {}", SDL_GetError());
   }
 #else
@@ -178,7 +202,9 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   });
 
 #ifdef AURORA_ENABLE_GX
-  gfx::initialize();
+  if (selectedBackend != BACKEND_D3D9) {
+    gfx::initialize();
+  }
   gx::fifo::init();
   imgui::create_context();
 #endif
@@ -209,13 +235,23 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
 void shutdown() noexcept {
 #ifdef AURORA_ENABLE_GX
   gx::fifo::shutdown();
-  gfx::render_worker::synchronize();
+  if (g_config.desiredBackend != BACKEND_D3D9) {
+    gfx::render_worker::synchronize();
+  }
 #ifdef AURORA_ENABLE_RMLUI
   rmlui::shutdown();
 #endif
   imgui::shutdown();
-  gfx::shutdown();
-  webgpu::shutdown();
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    d3d9::clear_textures();
+    d3d9::shutdown();
+  } else
+#endif
+  {
+    gfx::shutdown();
+    webgpu::shutdown();
+  }
 #endif
   input::shutdown();
   window::shutdown();
@@ -236,6 +272,23 @@ const AuroraEvent* update() noexcept {
 bool begin_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    if (!window::is_presentable() || window::is_paused()) {
+      return false;
+    }
+    const auto size = window::get_window_size();
+    s_width = size.native_fb_width;
+    s_height = size.native_fb_height;
+    if (!d3d9::begin_frame(s_width, s_height)) {
+      return false;
+    }
+    d3d9::set_view(d3d9::Identity);
+    imgui::new_frame(size);
+    gx::fifo::begin_frame();
+    return true;
+  }
+#endif
   {
     if (!window::is_presentable()) {
       webgpu::release_surface();
@@ -266,6 +319,20 @@ void end_frame() noexcept {
 #ifdef AURORA_ENABLE_GX
   gx::fifo::drain();
   gx::fifo::end_frame();
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    d3d9::trim_textures();
+    d3d9::replay();
+#ifdef AURORA_ENABLE_RMLUI
+    if (rmlui::is_initialized()) {
+      rmlui::record_frame({0.f, 0.f, float(s_width), float(s_height), 0.f, 1.f});
+    }
+#endif
+    imgui::render_d3d9();
+    d3d9::end_frame();
+    return;
+  }
+#endif
   gx::texture::end_frame();
   gfx::finish();
   auto imguiDrawData = imgui::freeze();
@@ -446,7 +513,25 @@ void end_frame() noexcept {
 } // namespace
 } // namespace aurora
 
+#ifdef AURORA_D3D9
+void aurora::d3d9::frame_size(uint32_t& width, uint32_t& height) noexcept {
+  width = aurora::s_width;
+  height = aurora::s_height;
+}
+#endif
+
 // C API bindings
+void aurora_d3d9_set_view(const float* view) {
+#ifdef AURORA_D3D9
+  if (view && aurora::d3d9::active()) {
+    auto m = aurora::d3d9::Identity;
+    std::copy_n(view, 12, m.begin());
+    aurora::d3d9::set_view(m);
+  }
+#else
+  (void)view;
+#endif
+}
 AuroraInfo aurora_initialize(int argc, char* argv[], const AuroraConfig* config) {
   return aurora::initialize(argc, argv, *config);
 }
@@ -457,9 +542,9 @@ void aurora_end_frame() { aurora::end_frame(); }
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {
   if (count != nullptr) {
-    *count = aurora::PreferredBackendOrder.size();
+    *count = aurora::AvailableBackends.size();
   }
-  return aurora::PreferredBackendOrder.data();
+  return aurora::AvailableBackends.data();
 }
 void aurora_set_log_level(AuroraLogLevel level) { aurora::g_config.logLevel = level; }
 void aurora_set_pause_on_focus_lost(bool value) { aurora::g_config.pauseOnFocusLost = value; }
@@ -469,6 +554,9 @@ void aurora_set_background_input(bool value) {
 }
 void aurora_set_resampler(AuroraSampler sampler) {
 #ifdef AURORA_ENABLE_GX
+  if (aurora_get_backend() == BACKEND_D3D9) {
+    return;
+  }
   aurora::webgpu::set_resampler(sampler);
 #else
   (void)sampler;

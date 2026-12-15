@@ -1,4 +1,7 @@
 #include "texture.hpp"
+#ifdef AURORA_D3D9
+#include "../d3d9/backend.hpp"
+#endif
 
 #include "../gfx/recording.hpp"
 #include "../gfx/tex_palette_conv.hpp"
@@ -798,7 +801,15 @@ void clear_copy_texture_cache() noexcept {
   texture::invalidate_bindings();
 }
 
-void clear_static_texture_cache() noexcept { s_pendingCacheClears.fetch_add(1, std::memory_order_release); }
+void clear_static_texture_cache() noexcept {
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    d3d9::invalidate_textures();
+    return;
+  }
+#endif
+  s_pendingCacheClears.fetch_add(1, std::memory_order_release);
+}
 
 void evict_copy_texture(const void* dest) noexcept {
   absl::flat_hash_set<const void*> sourceIdentities;

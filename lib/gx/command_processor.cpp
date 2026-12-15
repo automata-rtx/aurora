@@ -10,6 +10,9 @@
 #include "regs.hpp"
 #include "shader_info.hpp"
 #include "texture.hpp"
+#if defined(AURORA_D3D9)
+#include "d3d9_decode.hpp"
+#endif
 
 #include <tracy/Tracy.hpp>
 
@@ -488,6 +491,36 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
   push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
 }
 
+#if defined(AURORA_D3D9)
+static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<const u8> vertices,
+                        std::span<const u8> indices = {}) noexcept {
+  if (d3d9::offscreen() || vtxCount == 0 || g_gxState.cullMode == GX_CULL_ALL) {
+    return;
+  }
+  d3d9::Draw draw;
+  GXTexMapID map;
+  if (!decode_d3d9_draw(draw, map, g_gxState, prim, fmt, vtxCount, vertices, indices, d3d9::indexed_blending())) {
+    static std::bitset<256> warned;
+    if (!warned.test(static_cast<u8>(prim))) {
+      warned.set(static_cast<u8>(prim));
+      Log.warn("D3D9 skipped unsupported or invalid GX primitive 0x{:02X} ({} vertices)", static_cast<u8>(prim),
+               vtxCount);
+    }
+    return;
+  }
+  if (map != GX_TEXMAP_NULL && !d3d9::bind_texture(draw, map)) {
+    // Rendering a copy-dependent overlay as opaque white can hide the whole scene.
+    static bool warnedTexture = false;
+    if (!warnedTexture) {
+      warnedTexture = true;
+      Log.warn("D3D9 skipped a draw requiring an unavailable texture or framebuffer copy");
+    }
+    return;
+  }
+  d3d9::enqueue(std::move(draw));
+}
+#endif
+
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
   ZoneScoped;
   u32 vtxSize;
@@ -499,6 +532,13 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   u32 totalVtxBytes = vtxCount * vtxSize;
   if (totalVtxBytes > reader.remaining())
     UNLIKELY { handle_draw_overrun(totalVtxBytes, reader); }
+
+#if defined(AURORA_D3D9)
+  if (d3d9::active()) {
+    record_d3d9(prim, fmt, vtxCount, reader.take(totalVtxBytes));
+    return;
+  }
+#endif
 
   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
@@ -692,12 +732,29 @@ void handle_aurora(ByteReader& reader) noexcept {
   } else if (subCmd == GX_AURORA_LOAD_COPY_DEST) {
     g_gxState.texCopyDest = reinterpret_cast<const void*>(reader.read<u64>());
   } else if (subCmd == GX_AURORA_REQUEST_DEPTH_SNAPSHOT) {
+#if defined(AURORA_D3D9)
+    if (d3d9::active()) {
+      return;
+    }
+#endif
     gfx::depth_peek::request_snapshot();
   } else if (subCmd == GX_AURORA_BEGIN_OFFSCREEN) {
     const u32 width = reader.read<u32>();
     const u32 height = reader.read<u32>();
+#if defined(AURORA_D3D9)
+    if (d3d9::active()) {
+      d3d9::set_offscreen(true);
+      return;
+    }
+#endif
     gfx::begin_offscreen(width, height);
   } else if (subCmd == GX_AURORA_END_OFFSCREEN) {
+#if defined(AURORA_D3D9)
+    if (d3d9::active()) {
+      d3d9::set_offscreen(false);
+      return;
+    }
+#endif
     gfx::end_offscreen();
   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {
     evict_texture_object(reader.read<u32>());
@@ -735,7 +792,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     const size_t idxBytes = static_cast<size_t>(indexCount) * sizeof(u16);
     // Index data is always host-endian; push it to the GPU buffer as-is
     const auto indexData = reader.take(idxBytes);
-    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     u32 vtxSize;
     if (g_gxState.lastVtxFmt == fmt) {
       vtxSize = g_gxState.lastVtxSize;
@@ -744,10 +800,26 @@ void handle_aurora(ByteReader& reader) noexcept {
     }
     const u32 totalVtxBytes = vtxCount * vtxSize;
     const auto vertexData = reader.take(totalVtxBytes);
+#if defined(AURORA_D3D9)
+    if (d3d9::active()) {
+      if (indexCount != 0) {
+        record_d3d9(prim, fmt, vtxCount, vertexData, indexData);
+      }
+      return;
+    }
+#endif
+    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {
       push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
     }
+#if defined(AURORA_D3D9)
+  } else if (d3d9::active() && (subCmd == GX_AURORA_DEBUG_GROUP_PUSH || subCmd == GX_AURORA_DEBUG_MARKER_INSERT ||
+                               subCmd == GX_AURORA_DEBUG_GROUP_POP)) {
+    if (subCmd != GX_AURORA_DEBUG_GROUP_POP) {
+      reader.skip(reader.read<u16>());
+    }
+#endif
   } else if (subCmd == GX_AURORA_DEBUG_GROUP_PUSH) {
     auto label = reader.read_string();
     gfx::push_debug_group(std::move(label));

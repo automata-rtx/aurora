@@ -18,6 +18,10 @@
 #include "rmlui/ImageEffects.hpp"
 #include "rmlui/SystemInterface_Aurora.h"
 #include "rmlui/WebGPURenderInterface.hpp"
+#ifdef AURORA_D3D9
+#include "d3d9/backend.hpp"
+#include "rmlui/D3D9RenderInterface.hpp"
+#endif
 #include "webgpu/gpu.hpp"
 
 namespace aurora::rmlui {
@@ -43,7 +47,7 @@ float s_uiScale = 0.0f;
 webgpu::TextureWithSampler s_renderTarget;
 wgpu::BindGroup s_renderTargetCopyBindGroup;
 
-WebGPURenderInterface* get_render_interface() noexcept {
+WebGPURenderInterface* webgpu_render_interface() noexcept {
   return static_cast<WebGPURenderInterface*>(Backend::GetRenderInterface()); // NOLINT(*-pro-type-static-cast-downcast)
 }
 
@@ -55,6 +59,11 @@ Rml::Vector2i dimensions_from_viewport(const gfx::Viewport& viewport) noexcept {
 }
 
 Rml::Vector2i presentation_dimensions_from_window_size(const AuroraWindowSize& size) noexcept {
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    return {static_cast<int>(std::max(1u, size.native_fb_width)), static_cast<int>(std::max(1u, size.native_fb_height))};
+  }
+#endif
   const auto viewport =
       webgpu::calculate_present_viewport(size.native_fb_width, size.native_fb_height, size.fb_width, size.fb_height);
   return dimensions_from_viewport(viewport);
@@ -356,14 +365,19 @@ void initialize(const AuroraWindowSize& size) noexcept {
 
   g_fileInterface = new FileInterface_SDL();
 
-  auto* renderInterface = get_render_interface();
   Rml::SetSystemInterface(Backend::GetSystemInterface());
-  Rml::SetRenderInterface(renderInterface);
+  Rml::SetRenderInterface(Backend::GetRenderInterface());
   Rml::SetFileInterface(g_fileInterface);
 
-  renderInterface->SetWindowSize(dim);
-  renderInterface->SetRenderTargetFormat(webgpu::g_graphicsConfig.surfaceConfiguration.format);
-  renderInterface->CreateDeviceObjects();
+#ifdef AURORA_D3D9
+  if (!d3d9::active())
+#endif
+  {
+    auto* renderInterface = webgpu_render_interface();
+    renderInterface->SetWindowSize(dim);
+    renderInterface->SetRenderTargetFormat(webgpu::g_graphicsConfig.surfaceConfiguration.format);
+    renderInterface->CreateDeviceObjects();
+  }
 
   Rml::Initialise();
   register_image_effects();
@@ -379,6 +393,8 @@ void initialize(const AuroraWindowSize& size) noexcept {
     Log.error("Failed to initialize RmlUI Context!");
     Rml::Shutdown();
     Backend::Shutdown();
+    delete g_fileInterface;
+    g_fileInterface = nullptr;
   }
 }
 
@@ -456,6 +472,17 @@ RecordedFrame record_frame(const webgpu::Viewport& presentViewport) noexcept {
 
   ZoneScoped;
   const Rml::Vector2i dim = dimensions_from_viewport(presentViewport);
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    sync_context_metrics(dim);
+    g_context->Update();
+    auto* renderer = static_cast<D3D9RenderInterface*>(Backend::GetRenderInterface());
+    renderer->BeginFrame(dim);
+    g_context->Render();
+    renderer->EndFrame();
+    return {};
+  }
+#endif
   ensure_render_target(dim);
   if (!s_renderTarget.view) {
     return {};
@@ -465,7 +492,7 @@ RecordedFrame record_frame(const webgpu::Viewport& presentViewport) noexcept {
   g_context->Update();
   const bool needsBackdrop = context_has_visible_backdrop_filter(g_context);
 
-  auto* renderInterface = get_render_interface();
+  auto* renderInterface = webgpu_render_interface();
   renderInterface->SetWindowSize(g_context->GetDimensions());
   renderInterface->BeginFrame(s_renderTarget, webgpu::present_source(),
                               needsBackdrop ? BaseLayerContent::Scene : BaseLayerContent::Transparent);
@@ -492,6 +519,8 @@ void shutdown() noexcept {
   s_trackedTouches = {};
   Rml::Shutdown();
   Backend::Shutdown();
+  delete g_fileInterface;
+  g_fileInterface = nullptr;
   g_context = nullptr;
   s_renderTarget = {};
   s_renderTargetCopyBindGroup = {};

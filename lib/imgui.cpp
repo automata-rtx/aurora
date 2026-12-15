@@ -21,9 +21,23 @@
 #include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_sdlrenderer3.h"
 #include "backends/imgui_impl_wgpu.h"
+#ifdef AURORA_D3D9
+#include "d3d9/backend.hpp"
+#include "d3d9/texture.hpp"
+#include <d3d9.h>
+#include <wrl/client.h>
+#include "backends/imgui_impl_dx9.h"
+#endif
 #include "tracy/Tracy.hpp"
 
 namespace aurora::imgui {
+#ifdef AURORA_D3D9
+static std::vector<Microsoft::WRL::ComPtr<IDirect3DTexture9>> s_dxTextures;
+void render_d3d9() noexcept {
+  ImGui::Render();
+  ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+}
+#endif
 namespace {
 float g_scale;
 std::string g_imguiSettings{};
@@ -92,6 +106,13 @@ void create_context() noexcept {
 
 void initialize() noexcept {
   ZoneScoped;
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    ImGui_ImplSDL3_InitForD3D(window::get_sdl_window());
+    ImGui_ImplDX9_Init(d3d9::device());
+    return;
+  }
+#endif
   SDL_Renderer* renderer = window::get_sdl_renderer();
   ImGui_ImplSDL3_InitForSDLRenderer(window::get_sdl_window(), renderer);
   g_useSdlRenderer = renderer != nullptr;
@@ -107,6 +128,12 @@ void initialize() noexcept {
 
 void shutdown() noexcept {
   ZoneScoped;
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    s_dxTextures.clear();
+    ImGui_ImplDX9_Shutdown();
+  } else
+#endif
   if (g_useSdlRenderer) {
     ImGui_ImplSDLRenderer3_Shutdown();
   } else {
@@ -164,6 +191,11 @@ void new_frame(const AuroraWindowSize& size) noexcept {
   };
   ImVec2 displaySize{static_cast<float>(size.width), static_cast<float>(size.height)};
 
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    ImGui_ImplDX9_NewFrame();
+  } else
+#endif
   if (g_useSdlRenderer) {
     if (SDL_Renderer* renderer = window::get_sdl_renderer()) {
       float renderScaleX = 1.0f;
@@ -243,6 +275,20 @@ void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexc
 }
 
 ImTextureID add_texture(uint32_t width, uint32_t height, const uint8_t* data) noexcept {
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    Microsoft::WRL::ComPtr<IDirect3DTexture9> texture;
+    if (!data) {
+      return {};
+    }
+    texture.Attach(d3d9::upload_rgba({data, size_t(width) * height * 4}, width, height));
+    if (!texture) {
+      return {};
+    }
+    s_dxTextures.push_back(std::move(texture));
+    return reinterpret_cast<ImTextureID>(s_dxTextures.back().Get());
+  }
+#endif
   if (SDL_Renderer* renderer = window::get_sdl_renderer()) {
     SDL_Texture* texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, width, height);
     SDL_UpdateTexture(texture, nullptr, data, width * 4);

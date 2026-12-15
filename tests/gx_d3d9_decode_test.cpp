@@ -1,0 +1,574 @@
+#include "gx/d3d9_decode.hpp"
+#include "gx/gx.hpp"
+
+#include <gtest/gtest.h>
+#include <cstring>
+
+namespace aurora::gx {
+namespace {
+
+class D3D9Decode : public ::testing::Test {
+protected:
+  GXState state{};
+  d3d9::Draw draw;
+  GXTexMapID map = GX_TEXMAP_NULL;
+
+  void set(GXAttr attr, GXAttrType mode, GXCompCnt count, GXCompType type, u8 frac = 0) {
+    state.vtxDesc[attr] = mode;
+    state.vtxFmts[GX_VTXFMT2].attrs[attr] = {count, type, frac};
+  }
+
+  void SetUp() override {
+    set(GX_VA_POS, GX_DIRECT, GX_POS_XY, GX_U8);
+    state.pnMtx[0].pos = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    state.pnMtx[0].nrm = state.pnMtx[0].pos;
+  }
+
+  bool decode(const std::vector<u8>& vertices, u16 count = 3, GXPrimitive prim = GX_TRIANGLES,
+              std::span<const u8> indices = {}) {
+    return decode_d3d9_draw(draw, map, state, prim, GX_VTXFMT2, count, vertices, indices);
+  }
+};
+
+TEST_F(D3D9Decode, DirectBigEndianAndRigidTransform) {
+  state.currentPnMtx = 3;
+  state.pnMtx[3].pos = {{1, 0, 0, 31}, {0, 1, 0, 8}, {0, 0, 1, -12}};
+  set(GX_VA_POS, GX_DIRECT, GX_POS_XYZ, GX_S16, 1);
+  set(GX_VA_NRM, GX_DIRECT, GX_NRM_XYZ, GX_S8, 6);
+  set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
+  set(GX_VA_TEX0, GX_DIRECT, GX_TEX_ST, GX_F32);
+  const std::vector<u8> vertex{0xff, 0xfd, 0, 4, 0, 2, 0, 0xc0, 0, 1, 2, 3, 4, 0x3f, 0, 0, 0, 0xbf, 0x80, 0, 0};
+  std::vector<u8> bytes;
+  for (int i = 0; i < 3; ++i) {
+    bytes.insert(bytes.end(), vertex.begin(), vertex.end());
+  }
+  ASSERT_TRUE(decode(bytes));
+  EXPECT_EQ(map, GX_TEXMAP_NULL);
+  EXPECT_EQ(draw.indices, (std::vector<u16>{0, 1, 2}));
+  ASSERT_EQ(draw.vertices.size(), 3);
+  const auto v = draw.vertices[1];
+  EXPECT_EQ(v.x, -1.5f);
+  EXPECT_EQ(v.y, 2.f);
+  EXPECT_EQ(v.z, 1.f);
+  EXPECT_EQ(v.ny, -1.f);
+  EXPECT_EQ(v.color, 0x04010203u);
+  EXPECT_EQ(v.u, 0.5f);
+  EXPECT_EQ(v.v, -1.f);
+  EXPECT_EQ(draw.modelView[3], 31.f);
+  EXPECT_EQ(draw.modelView[11], -12.f);
+  state.pnMtx[3].pos.m0[3] = 99.f;
+  ASSERT_TRUE(decode(bytes));
+  EXPECT_EQ(draw.vertices[1].x, v.x);
+  EXPECT_EQ(draw.modelView[3], 99.f);
+}
+
+TEST_F(D3D9Decode, IndexedMixedEndianOwnsUnalignedDataAndChecksBounds) {
+  set(GX_VA_POS, GX_INDEX16, GX_POS_XY, GX_S16, 2);
+  set(GX_VA_CLR0, GX_INDEX8, GX_CLR_RGBA, GX_RGBA4);
+  set(GX_VA_TEX0, GX_INDEX8, GX_TEX_S, GX_U16, 8);
+  u8 positions[]{0, 0, 0, 0, 0xaa, 0xf8, 0xff, 4, 0};
+  u8 colors[]{0xfe, 0xdc};
+  u8 coords[]{1, 0x80};
+  state.arrays[GX_VA_POS] = {positions, sizeof(positions), 5, true};
+  state.arrays[GX_VA_CLR0] = {colors, sizeof(colors), 2, false};
+  state.arrays[GX_VA_TEX0] = {coords, sizeof(coords), 2, false};
+  const std::vector<u8> bytes{0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+  u16 native[]{2, 1, 0};
+  u8 storage[1 + sizeof(native)]{};
+  std::memcpy(storage + 1, native, sizeof(native));
+  const std::span<const u8> indices{storage + 1, sizeof(native)};
+  ASSERT_TRUE(decode(bytes, 3, GX_TRIANGLES, indices));
+  positions[5] = 0;
+  positions[6] = 0;
+  EXPECT_EQ(draw.indices, (std::vector<u16>{2, 1, 0}));
+  EXPECT_EQ(draw.vertices[0].x, -2.f);
+  EXPECT_EQ(draw.vertices[0].y, 1.f);
+  EXPECT_EQ(draw.vertices[0].color, 0xccffeedd);
+  EXPECT_EQ(draw.vertices[2].u, 1.5f);
+  EXPECT_EQ(draw.vertices[2].v, 0.f);
+  ASSERT_TRUE(decode(bytes));
+  EXPECT_EQ(draw.vertices[0].x, 0.f);
+  EXPECT_FALSE(decode(bytes, 3, GX_TRIANGLES, indices.first(5)));
+  native[1] = 3;
+  std::memcpy(storage + 1, native, sizeof(native));
+  EXPECT_FALSE(decode(bytes, 3, GX_TRIANGLES, indices));
+  --state.arrays[GX_VA_POS].size;
+  EXPECT_FALSE(decode(bytes));
+  state.arrays[GX_VA_POS].data = nullptr;
+  EXPECT_FALSE(decode(bytes));
+}
+
+TEST_F(D3D9Decode, TrianglesMatchDisplayListExpansion) {
+  const std::vector<u8> quad{0, 0, 1, 0, 1, 1, 0, 1};
+  ASSERT_TRUE(decode(quad, 4, GX_QUADS));
+  EXPECT_EQ(draw.indices, (std::vector<u16>{0, 1, 2, 2, 3, 0}));
+  ASSERT_TRUE(decode(quad, 4, GX_TRIANGLESTRIP));
+  EXPECT_EQ(draw.indices, (std::vector<u16>{0, 1, 2, 2, 1, 3}));
+  ASSERT_TRUE(decode(quad, 4, GX_TRIANGLEFAN));
+  EXPECT_EQ(draw.indices, (std::vector<u16>{0, 1, 2, 0, 2, 3}));
+  EXPECT_FALSE(decode(quad, 4, GX_LINES));
+  EXPECT_FALSE(decode(quad, 4, GX_TRIANGLES));
+  EXPECT_FALSE(decode(quad, 3, GX_TRIANGLES));
+  EXPECT_FALSE(decode({0, 0, 1, 0, 1}));
+  ASSERT_TRUE(decode(std::vector<u8>(65535 * 2), 65535, GX_TRIANGLESTRIP));
+  EXPECT_EQ(draw.indices.size(), 65533u * 3);
+  EXPECT_EQ(draw.indices.back(), 65534);
+}
+
+TEST_F(D3D9Decode, MixedSelectorsUsePerVertexEyeSpace) {
+  state.vtxDesc[GX_VA_PNMTXIDX] = GX_DIRECT;
+  state.pnMtx[2].pos = {{1, 0, 0, 12}, {0, 1, 0, 5}, {0, 0, 1, -4}};
+  state.pnMtx[2].nrm = {{0, -1, 0, 0}, {1, 0, 0, 0}, {0, 0, 1, 0}};
+  const std::vector<u8> rigid{6, 1, 2, 6, 2, 3, 6, 0, 0};
+  ASSERT_TRUE(decode(rigid));
+  EXPECT_EQ(draw.modelView[3], 12.f);
+  EXPECT_EQ(draw.vertices[0].x, 1.f);
+  auto mixed = rigid;
+  mixed[3] = 0;
+  ASSERT_TRUE(decode(mixed));
+  EXPECT_EQ(draw.modelView, d3d9::Identity);
+  EXPECT_EQ(draw.vertices[0].x, 13.f);
+  EXPECT_EQ(draw.vertices[0].z, -4.f);
+  EXPECT_EQ(draw.vertices[0].ny, 1.f);
+  EXPECT_EQ(draw.vertices[1].x, 2.f);
+  mixed[6] = 30;
+  EXPECT_FALSE(decode(mixed));
+}
+
+TEST_F(D3D9Decode, IndexedPaletteKeepsPositionsAcrossPoseAndSlotChanges) {
+  state.projType = GX_PERSPECTIVE;
+  state.vtxDesc[GX_VA_PNMTXIDX] = GX_DIRECT;
+  state.pnMtx[9] = state.pnMtx[0];
+  std::vector<u8> source{27, 1, 2, 0, 2, 3, 27, 0, 0};
+  auto run = [&] { return decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, source, {}, true); };
+  ASSERT_TRUE(run());
+  ASSERT_TRUE(draw.palette);
+  EXPECT_EQ(draw.palette->count, 2u);
+  EXPECT_TRUE(draw.palette->batches.empty());
+  const auto before = draw.palette->vertices;
+  ASSERT_EQ(before.size(), 3u);
+  EXPECT_EQ(before[0].indices[0], 0);
+  EXPECT_EQ(before[1].indices[0], 1);
+  EXPECT_EQ(before[1].indices[1], 1);
+  EXPECT_EQ(before[1].weight, 1.f);
+  source[0] = source[6] = 12;
+  state.pnMtx[4].pos = {{1, 0, 0, 12}, {0, 1, 0, 5}, {0, 0, 1, -4}};
+  ASSERT_TRUE(run());
+  ASSERT_TRUE(draw.palette);
+  EXPECT_EQ(draw.palette->modelView[0][3], 12.f);
+  EXPECT_EQ(draw.palette->modelView[0][15], 1.f);
+  ASSERT_EQ(draw.vertex_count(), before.size());
+  EXPECT_EQ(std::memcmp(before.data(), draw.palette->vertices.data(), before.size() * sizeof(before[0])), 0);
+  state.projType = GX_ORTHOGRAPHIC;
+  ASSERT_TRUE(run());
+  EXPECT_FALSE(draw.palette);
+  EXPECT_EQ(draw.vertices.front().x, 13.f);
+  source[0] = 30;
+  EXPECT_FALSE(run());
+}
+
+TEST_F(D3D9Decode, TenSlotsSplitOnTriangleBoundariesWithLocalIndices) {
+  state.projType = GX_PERSPECTIVE;
+  state.vtxDesc[GX_VA_PNMTXIDX] = GX_DIRECT;
+  std::vector<u8> source;
+  for (u8 i = 0; i < 10; ++i) {
+    source.insert(source.end(), {u8(3 * i), i, 0});
+    state.pnMtx[i].pos = {{1, 0, 0, float(i)}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  }
+  const std::vector<u16> indices{0,1,2, 3,4,5, 6,7,0, 7,8,9, 9,7,0};
+  const std::span<const u8> bytes{reinterpret_cast<const u8*>(indices.data()), indices.size() * sizeof(u16)};
+  ASSERT_TRUE(decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 10, source, bytes, true));
+  ASSERT_TRUE(draw.palette);
+  const auto& p = *draw.palette;
+  ASSERT_EQ(p.batches.size(), 2u);
+  EXPECT_EQ(p.batches[0].vertexCount, 8u);
+  EXPECT_EQ(p.batches[1].vertexCount, 4u);
+  unsigned visited = 0;
+  for (const auto& batch : p.batches) {
+    ASSERT_LE(batch.count, 8u);
+    ASSERT_EQ(batch.firstIndex, visited);
+    ASSERT_EQ(batch.indexCount % 3, 0u);
+    for (unsigned i = 0; i < batch.indexCount; ++i, ++visited) {
+      ASSERT_LT(draw.indices[visited], batch.vertexCount);
+      const auto& v = p.vertices.at(batch.firstVertex + draw.indices[visited]);
+      ASSERT_LT(v.indices[0], batch.count);
+      EXPECT_EQ(v.x, float(indices[visited]));
+      EXPECT_EQ(p.modelView[batch.slots[v.indices[0]]][3], v.x);
+    }
+  }
+  EXPECT_EQ(visited, indices.size());
+}
+
+TEST_F(D3D9Decode, SelectedMapTexgenAndPostMatrixStaySeparate) {
+  set(GX_VA_TEX1, GX_DIRECT, GX_TEX_ST, GX_U8, 2);
+  state.numTevStages = 2;
+  state.tevStages[0].texMapId = GX_TEXMAP0;
+  state.tevStages[0].texCoordId = GX_TEXCOORD0;
+  auto& stage = state.tevStages[1];
+  stage.texCoordId = GX_TEXCOORD3;
+  stage.texMapId = GX_TEXMAP5;
+  stage.colorPass.d = GX_CC_TEXC;
+  state.tcgs[3] = {GX_TG_MTX3x4, GX_TG_TEX1, GX_TEXMTX2, GX_PTTEXMTX1};
+  state.texMtxs[2] = {{2, 0, 3, 1}, {0, 3, 0, -1}, {0, 1, 0, 2}};
+  state.ptTexMtxs[1] = {{1, 0, 0, 5}, {0, 2, 0, 0}, {0, 0, 1, 0}};
+  ASSERT_TRUE(decode({0, 0, 2, 4, 1, 0, 4, 0, 0, 1, 0, 0}));
+  EXPECT_EQ(map, GX_TEXMAP5);
+  EXPECT_EQ(draw.vertices[0].u, 0.5f);
+  EXPECT_EQ(draw.vertices[0].v, 1.f);
+  EXPECT_TRUE(draw.base.projectedUV);
+  EXPECT_EQ(draw.base.uvTransform, (d3d9::Matrix{2, 0, 9, 0, 0, 6, -2, 0, 0, 1, 2, 0, 0, 0, 0, 1}));
+}
+
+TEST_F(D3D9Decode, PerVertexTexgenReadsIndependentNbtIndices) {
+  state.vtxDesc[GX_VA_TEX0MTXIDX] = GX_DIRECT;
+  set(GX_VA_NRM, GX_INDEX8, GX_NRM_NBT3, GX_S8, 6);
+  const s8 nbt[]{0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, -64, 0};
+  state.arrays[GX_VA_NRM] = {nbt, sizeof(nbt), 9, true};
+  state.tcgs[0] = {GX_TG_MTX2x4, GX_TG_TANGENT, GX_IDENTITY};
+  state.texMtxs[0] = {{2, 0, 0, 5}, {0, -1, 0, 0}, {0, 0, 0, 0}};
+  const std::vector<u8> bytes{30, 1, 1, 0, 0, 1, 60, 1, 0, 0, 0, 1, 60, 0, 1, 0, 0, 1};
+  ASSERT_TRUE(decode(bytes));
+  EXPECT_EQ(draw.vertices[0].nz, 1.f);
+  EXPECT_EQ(draw.vertices[0].u, 6.f);
+  EXPECT_EQ(draw.vertices[0].v, 1.f);
+  EXPECT_EQ(draw.vertices[1].u, 0.5f);
+  EXPECT_EQ(draw.vertices[1].v, -1.f);
+  --state.arrays[GX_VA_NRM].size;
+  EXPECT_FALSE(decode(bytes));
+}
+
+TEST_F(D3D9Decode, FlatRegisterAndMixedRasterSources) {
+  state.numTevStages = 1;
+  auto& stage = state.tevStages[0];
+  stage.colorPass.d = GX_CC_C1;
+  stage.alphaPass.d = GX_CA_A2;
+  state.colorRegs[GX_TEVREG1] = {1, 0, 0.5f, 0};
+  state.colorRegs[GX_TEVREG2] = {0, 0, 0, 0.25f};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_EQ(draw.vertices[0].color, 0x40ff0080u);
+  state.numChans = 2;
+  stage.channelId = GX_COLOR1A1;
+  stage.colorPass.d = GX_CC_RASC;
+  stage.alphaPass.d = GX_CA_RASA;
+  state.colorChannelConfig[GX_COLOR1].matSrc = GX_SRC_VTX;
+  state.colorChannelState[GX_ALPHA1].matColor = {0, 0, 0, 1};
+  set(GX_VA_CLR1, GX_DIRECT, GX_CLR_RGB, GX_RGB565);
+  ASSERT_TRUE(decode({0, 0, 0xf8, 0, 1, 0, 7, 0xe0, 0, 1, 0, 0x1f}));
+  EXPECT_EQ(draw.vertices[0].color, 0xffff0000u);
+  EXPECT_EQ(draw.vertices[1].color, 0xff00ff00u);
+  EXPECT_EQ(draw.vertices[2].color, 0xff0000ffu);
+}
+
+TEST_F(D3D9Decode, TextureAlphaTracksAnimatedRegisterWithoutChangingVertices) {
+  state.numTevStages = 1;
+  auto& stage = state.tevStages[0];
+  stage.texMapId = GX_TEXMAP0;
+  stage.texCoordId = GX_TEXCOORD0;
+  stage.colorPass.d = GX_CC_TEXC;
+  stage.alphaPass = {GX_CA_ZERO, GX_CA_A1, GX_CA_TEXA, GX_CA_ZERO};
+  for (int alpha : {0, 128, 255, -1, 256}) {
+    state.colorRegs[GX_TEVREG1] = {1, 1, 1, float(alpha) / 255.f};
+    ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+    EXPECT_EQ(draw.textureAlphaFactor, static_cast<u8>(alpha));
+    EXPECT_EQ(draw.vertices.front().color, 0xffffffffu);
+  }
+  stage.alphaPass = {GX_CA_ZERO, GX_CA_TEXA, GX_CA_KONST, GX_CA_ZERO};
+  stage.kaSel = GX_TEV_KASEL_K2_G;
+  state.kcolors[2] = {0, 0.5f, 0, 1};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_EQ(draw.textureAlphaFactor, 128);
+  stage.alphaOp.scale = GX_CS_SCALE_2;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_FALSE(draw.textureAlphaFactor);
+  stage.alphaOp.scale = GX_CS_SCALE_1;
+  state.tevSwapTable[GX_TEV_SWAP0].alpha = GX_CH_RED;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_FALSE(draw.textureAlphaFactor);
+}
+
+TEST_F(D3D9Decode, RegisterRampUnderAdditiveHighlightKeepsMeshAndMask) {
+  state.numTevStages = 2;
+  auto& first = state.tevStages[0];
+  first.texMapId = GX_TEXMAP0;
+  first.texCoordId = GX_TEXCOORD0;
+  first.colorPass = {GX_CC_C1, GX_CC_KONST, GX_CC_TEXC, GX_CC_C2};
+  first.kcSel = GX_TEV_KCSEL_K1;
+  state.colorRegs[GX_TEVREG2] = {-77.f / 255, -113.f / 255, -73.f / 255, 1};
+  state.kcolors[1] = {1, 1, 1, 1};
+  auto& second = state.tevStages[1];
+  second.texMapId = GX_TEXMAP1;
+  second.texCoordId = GX_TEXCOORD1;
+  second.colorPass = {GX_CC_ZERO, GX_CC_KONST, GX_CC_TEXC, GX_CC_CPREV};
+  second.kcSel = GX_TEV_KCSEL_K2;
+  state.kcolors[2] = {88.f / 255, 1, 48.f / 255, 0};
+  state.tcgs[1] = {GX_TG_MTX2x4, GX_TG_NRM, GX_TEXMTX0, GX_PTTEXMTX1};
+  state.texMtxs[0] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  state.ptTexMtxs[1] = {{0.5f, 0, 0, 0.5f}, {0, -0.5f, 0, 0.5f}, {0, 0, 1, 0}};
+  set(GX_VA_NRM, GX_DIRECT, GX_NRM_XYZ, GX_S8, 6);
+  set(GX_VA_TEX0, GX_DIRECT, GX_TEX_ST, GX_U8, 1);
+  const std::vector<u8> vertices{0,0, 64,0,0, 1,0,  1,0, 0,64,0, 0,1,  0,1, 0,0,64, 1,1};
+  for (bool green : {false, true}) {
+    state.colorRegs[GX_TEVREG1] = {0, green ? 1.f : 0.f, green ? 0.f : 1.f, 1};
+    state.texMtxs[0].m0[0] = green ? -1.f : 1.f;
+    ASSERT_TRUE(decode(vertices));
+    EXPECT_EQ(map, GX_TEXMAP0);
+    ASSERT_TRUE(draw.tint);
+    EXPECT_EQ(draw.tint->low, green ? 0x00ff00u : 0x0000ffu);
+    EXPECT_EQ(draw.tint->high, 0xffffffu);
+    EXPECT_EQ(draw.tint->diffuseScale, 0);
+    EXPECT_EQ(draw.tint->subtract, 0x4d7149u);
+    ASSERT_TRUE(draw.highlight);
+    EXPECT_EQ(draw.highlight->map, GX_TEXMAP1);
+    EXPECT_EQ(draw.highlight->rgb, 0x58ff30u);
+    ASSERT_EQ(draw.vertex_count(), 3u);
+    EXPECT_TRUE(draw.vertices.empty());
+    const auto& v = draw.highlight->vertices;
+    EXPECT_EQ(v[0].base.color, 0xffffffffu);
+    EXPECT_EQ(v[0].base.u, 0.5f);
+    EXPECT_EQ(v[0].base.v, 0.f);
+    EXPECT_EQ(v[0].u, green ? 0.f : 1.f);
+    EXPECT_EQ(v[0].v, 0.5f);
+    EXPECT_EQ(v[1].v, 0.f);
+  }
+  second.colorPass.d = GX_CC_ZERO;
+  ASSERT_TRUE(decode(vertices));
+  EXPECT_FALSE(draw.tint);
+  EXPECT_FALSE(draw.highlight);
+  EXPECT_EQ(draw.vertices.size(), 3u);
+}
+
+TEST_F(D3D9Decode, ShadedHighlightKeepsAlbedoFirstAndTransformsIndependent) {
+  state.numTevStages = 3;
+  auto& shade = state.tevStages[0];
+  auto& base = state.tevStages[1];
+  auto& add = state.tevStages[2];
+  shade.texMapId = GX_TEXMAP2;
+  shade.texCoordId = GX_TEXCOORD2;
+  shade.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_C1};
+  base.texMapId = GX_TEXMAP0;
+  base.texCoordId = GX_TEXCOORD0;
+  base.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV, GX_CC_ZERO};
+  add.texMapId = GX_TEXMAP1;
+  add.texCoordId = GX_TEXCOORD1;
+  add.colorPass = {GX_CC_ZERO, GX_CC_RASC, GX_CC_TEXC, GX_CC_CPREV};
+  add.colorOp.scale = GX_CS_SCALE_4;
+  add.alphaPass = {GX_CA_KONST, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO};
+  add.kaSel = GX_TEV_KASEL_K1_A;
+  state.kcolors[1] = {0, 0, 0, 0.75f};
+  state.tcgs[0] = {GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY, GX_PTTEXMTX0};
+  state.tcgs[1] = {GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY, GX_PTTEXMTX1};
+  state.tcgs[2] = {GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY, GX_PTTEXMTX2};
+  state.ptTexMtxs[0] = {{1, 0, 0, 0.25f}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  state.ptTexMtxs[1] = {{1, 0, 0, 0}, {0, 1, 0, 0.5f}, {0, 0, 1, 0}};
+  state.ptTexMtxs[2] = {{-1, 0, 0, 1}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  set(GX_VA_TEX0, GX_DIRECT, GX_TEX_ST, GX_U8, 2);
+  const std::vector<u8> vertices{0, 0, 2, 3, 1, 0, 0, 1, 0, 1, 1, 0};
+  ASSERT_TRUE(decode(vertices));
+  ASSERT_TRUE(draw.highlight && draw.highlight->shade);
+  EXPECT_EQ(map, GX_TEXMAP0);
+  EXPECT_EQ(draw.highlight->map, GX_TEXMAP1);
+  EXPECT_EQ(draw.highlight->shade->map, GX_TEXMAP2);
+  EXPECT_EQ(draw.textureAlphaFactor, 191);
+  EXPECT_EQ(draw.base.uvTransform[2], 0.25f);
+  EXPECT_EQ(draw.highlight->stage.uvTransform[6], 0.5f);
+  EXPECT_EQ(draw.highlight->shade->stage.uvTransform[0], -1.f);
+  EXPECT_EQ(draw.highlight->vertices.front().base.u, 0.5f);
+  state.ptTexMtxs[0] = {{1, 0, 0, -0.25f}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  ASSERT_TRUE(decode(vertices));
+  ASSERT_TRUE(draw.highlight && draw.highlight->shade);
+  EXPECT_EQ(draw.base.uvTransform[2], -0.25f);
+  EXPECT_EQ(draw.highlight->vertices.front().base.u, 0.5f);
+
+  // Reject unrelated three-stage materials or a mask requiring another stream.
+  state.tcgs[2].src = GX_TG_TEX1;
+  ASSERT_TRUE(decode(vertices));
+  EXPECT_FALSE(draw.highlight);
+  EXPECT_EQ(map, GX_TEXMAP2);
+  state.tcgs[2].src = GX_TG_TEX0;
+  add.alphaPass.a = GX_CA_TEXA;
+  ASSERT_TRUE(decode(vertices));
+  EXPECT_FALSE(draw.highlight);
+  EXPECT_FALSE(draw.textureAlphaFactor);
+}
+
+TEST_F(D3D9Decode, AdditiveTextureUsesIndependentMapCoordinateAndFactor) {
+  state.numTevStages = 2;
+  auto& base = state.tevStages[0];
+  base.texMapId = GX_TEXMAP2;
+  base.texCoordId = GX_TEXCOORD0;
+  base.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO};
+  auto& second = state.tevStages[1];
+  second.texMapId = GX_TEXMAP5;
+  second.texCoordId = GX_TEXCOORD3;
+  second.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_C1, GX_CC_CPREV};
+  state.colorRegs[GX_TEVREG1] = {0, 0.5f, 1, 0};
+  state.tcgs[3] = {GX_TG_MTX2x4, GX_TG_TEX1, GX_TEXMTX0};
+  state.texMtxs[0] = {{2, 0, 0, 4}, {0, 3, 0, -1}, {0, 0, 1, 0}};
+  set(GX_VA_TEX1, GX_DIRECT, GX_TEX_ST, GX_U8);
+  const std::vector<u8> vertices{0, 0, 2, 3, 1, 0, 0, 1, 0, 1, 1, 0};
+  ASSERT_TRUE(decode(vertices));
+  ASSERT_TRUE(draw.highlight);
+  EXPECT_FALSE(draw.tint);
+  EXPECT_EQ(map, GX_TEXMAP2);
+  EXPECT_EQ(draw.highlight->map, GX_TEXMAP5);
+  EXPECT_EQ(draw.highlight->rgb, 0x0080ffu);
+  EXPECT_EQ(draw.highlight->vertices.front().u, 2.f);
+  EXPECT_EQ(draw.highlight->vertices.front().v, 3.f);
+  EXPECT_EQ(draw.highlight->stage.uvTransform[2], 4.f);
+  EXPECT_EQ(draw.base.uvTransform[2], 0.f);
+  state.vtxDesc[GX_VA_PNMTXIDX] = GX_DIRECT;
+  state.projType = GX_PERSPECTIVE;
+  const std::vector<u8> mixed{0, 0, 0, 2, 3, 3, 1, 0, 0, 1, 0, 0, 1, 1, 0};
+  ASSERT_TRUE(decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, mixed, {}, true));
+  ASSERT_TRUE(draw.highlight);
+  ASSERT_TRUE(draw.palette);
+  EXPECT_EQ(draw.palette->vertices.front().u1, 2.f);
+  EXPECT_EQ(draw.palette->vertices.front().v1, 3.f);
+  EXPECT_EQ(draw.highlight->stage.uvTransform[2], 4.f);
+  state.vtxDesc[GX_VA_PNMTXIDX] = GX_NONE;
+  second.colorOp.scale = GX_CS_SCALE_2;
+  ASSERT_TRUE(decode(vertices));
+  EXPECT_FALSE(draw.highlight);
+  second.colorOp.scale = GX_CS_SCALE_1;
+  second.tevSwapTex = GX_TEV_SWAP1;
+  state.tevSwapTable[1].red = GX_CH_BLUE;
+  ASSERT_TRUE(decode(vertices));
+  EXPECT_FALSE(draw.highlight);
+  second.tevSwapTex = GX_TEV_SWAP0;
+  second.indTexMtxId = GX_ITM_0;
+  ASSERT_TRUE(decode(vertices));
+  EXPECT_FALSE(draw.highlight);
+  second.indTexMtxId = GX_ITM_OFF;
+  second.texCoordId = GX_TEXCOORD_NULL;
+  ASSERT_TRUE(decode(vertices));
+  EXPECT_FALSE(draw.highlight);
+}
+
+TEST_F(D3D9Decode, MaskWithFadingKonstAndScaledRasterColour) {
+  state.numTevStages = 2;
+  auto& first = state.tevStages[0];
+  first.texMapId = GX_TEXMAP0;
+  first.texCoordId = GX_TEXCOORD0;
+  first.colorPass = {GX_CC_ZERO, GX_CC_KONST, GX_CC_TEXC, GX_CC_ZERO};
+  first.alphaPass = {GX_CA_ZERO, GX_CA_KONST, GX_CA_TEXA, GX_CA_ZERO};
+  first.kcSel = GX_TEV_KCSEL_K1;
+  first.kaSel = GX_TEV_KASEL_K1_A;
+  auto& second = state.tevStages[1];
+  second.colorPass = {GX_CC_ZERO, GX_CC_CPREV, GX_CC_RASC, GX_CC_ZERO};
+  second.colorOp.scale = GX_CS_SCALE_4;
+  second.alphaPass.a = GX_CA_APREV;
+  for (int alpha : {130, 60, 0}) {
+    state.kcolors[1] = {0, 0, 0, alpha / 255.f};
+    ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+    ASSERT_TRUE(draw.tint);
+    EXPECT_EQ(draw.tint->low, 0u);
+    EXPECT_EQ(draw.tint->high, 0u);
+    EXPECT_EQ(draw.tint->diffuseScale, 4);
+    EXPECT_EQ(draw.textureAlphaFactor, alpha);
+  }
+  second.alphaPass.b = GX_CA_RASA;
+  state.kcolors[1] = {95.f / 255, 75.f / 255, 50.f / 255, 1};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  ASSERT_TRUE(draw.tint);
+  EXPECT_EQ(draw.tint->high, 0x5f4b32u);
+  EXPECT_FALSE(draw.textureAlphaFactor);
+  first.colorOp.bias = GX_TB_ADDHALF;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_FALSE(draw.tint);
+}
+
+TEST_F(D3D9Decode, RecolourPreviousTextureSample) {
+  state.numTevStages = 2;
+  auto& first = state.tevStages[0];
+  first.texMapId = GX_TEXMAP0;
+  first.texCoordId = GX_TEXCOORD0;
+  first.colorPass.a = GX_CC_TEXC;
+  state.tevStages[1].colorPass = {GX_CC_C0, GX_CC_C1, GX_CC_CPREV, GX_CC_ZERO};
+  state.colorRegs[GX_TEVREG0] = {64.f / 255, 0, 96.f / 255, 0};
+  state.colorRegs[GX_TEVREG1] = {190.f / 255, 64.f / 255, 1, 1};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  ASSERT_TRUE(draw.tint);
+  EXPECT_EQ(draw.tint->low, 0x400060u);
+  EXPECT_EQ(draw.tint->high, 0xbe40ffu);
+  EXPECT_FALSE(draw.highlight);
+  state.tevSwapTable[GX_TEV_SWAP0].red = GX_CH_BLUE;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_FALSE(draw.tint);
+}
+
+TEST_F(D3D9Decode, RasterAlphaDrivesColourIndependentlyOfTextureCoverage) {
+  state.numTevStages = 2;
+  auto& first = state.tevStages[0];
+  first.texMapId = GX_TEXMAP0;
+  first.texCoordId = GX_TEXCOORD0;
+  first.channelId = GX_COLOR0A0;
+  first.colorPass = {GX_CC_ZERO, GX_CC_RASA, GX_CC_ONE, GX_CC_ZERO};
+  first.alphaPass = {GX_CA_ZERO, GX_CA_RASA, GX_CA_TEXA, GX_CA_ZERO};
+  auto& next = state.tevStages[1];
+  next.colorPass = {GX_CC_ZERO, GX_CC_C1, GX_CC_CPREV, GX_CC_C0};
+  next.alphaPass = {GX_CA_ZERO, GX_CA_APREV, GX_CA_TEXA, GX_CA_KONST};
+  state.colorRegs[GX_TEVREG1] = {0, 0, 0, 1};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  ASSERT_TRUE(draw.tint);
+  EXPECT_TRUE(draw.tint->useRasterAlpha);
+  EXPECT_EQ(draw.tint->high, 0u);
+  EXPECT_EQ(map, GX_TEXMAP0);
+  next.colorPass.b = GX_CC_TEXC;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_FALSE(draw.tint);
+}
+
+TEST_F(D3D9Decode, DestinationMultiplyUsesCompareFloorOnlyForMatchingMaterial) {
+  state.numTevStages = 2;
+  state.blendMode = GX_BM_BLEND;
+  state.blendFacSrc = GX_BL_DSTCLR;
+  state.blendFacDst = GX_BL_ZERO;
+  auto& first = state.tevStages[0];
+  first.texMapId = GX_TEXMAP0;
+  first.texCoordId = GX_TEXCOORD0;
+  first.colorOp.scale = GX_CS_DIVIDE_2;
+  first.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_KONST};
+  auto& second = state.tevStages[1];
+  second.texMapId = GX_TEXMAP1;
+  second.texCoordId = GX_TEXCOORD1;
+  second.colorPass = {GX_CC_TEXC, GX_CC_CPREV, GX_CC_ONE, GX_CC_KONST};
+  second.colorOp.op = GX_TEV_COMP_R8_GT;
+  second.kcSel = GX_TEV_KCSEL_K1;
+  state.kcolors[1] = {200.f / 255, 200.f / 255, 210.f / 255, 1};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  ASSERT_TRUE(draw.tint);
+  EXPECT_EQ(draw.tint->low, 0xc8c8d2u);
+  EXPECT_EQ(draw.tint->high, 0xffffffu);
+  state.blendFacSrc = GX_BL_SRCALPHA;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_FALSE(draw.tint);
+}
+
+TEST_F(D3D9Decode, ForwardDepthClipAndCombinedAlpha) {
+  state.proj.m2 = {0, 0, 0.125f, -3};
+  state.proj.m3 = {0, 0, -1, 0};
+  state.renderViewport = {1, 2, 320, 224, 0.25f, 0.75f};
+  state.renderScissor = {5, 6, 300, 200};
+  state.blendFacSrc = GX_BL_INVDSTALPHA;
+  state.depthCompare = false;
+  state.alphaCompare = {GX_GEQUAL, 75, GX_AOP_AND, GX_LEQUAL, 75};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 1, 1}));
+  EXPECT_EQ(draw.projection[10], -0.875f);
+  EXPECT_EQ(draw.projection[11], -3.f);
+  EXPECT_EQ(draw.width, 320.f);
+  EXPECT_EQ(draw.minZ, 0.25f);
+  EXPECT_EQ(draw.scissorX, 5);
+  EXPECT_EQ(draw.scissorWidth, 300u);
+  EXPECT_EQ(draw.srcBlend, GX_BL_ZERO);
+  EXPECT_FALSE(draw.depthWrite);
+  EXPECT_FALSE(draw.alphaWrite);
+  EXPECT_EQ(draw.alphaFunc, GX_EQUAL);
+  EXPECT_EQ(draw.alphaRef, 75u);
+  state.alphaCompare = {GX_NEVER, 0, GX_AOP_XNOR, GX_EQUAL, 33};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 1, 1}));
+  EXPECT_EQ(draw.alphaFunc, GX_NEQUAL);
+  EXPECT_EQ(draw.alphaRef, 33u);
+}
+
+} // namespace
+} // namespace aurora::gx

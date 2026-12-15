@@ -1,0 +1,118 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <vector>
+
+struct SDL_Window;
+struct IDirect3DDevice9Ex;
+
+namespace aurora::d3d9 {
+// Mathematical row-major matrices acting on column vectors. Transpose once at D3D9 submission.
+using Matrix = std::array<float, 16>;
+inline constexpr Matrix Identity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+
+struct Vertex {
+  float x{}, y{}, z{};
+  float nx{}, ny{}, nz{1.f};
+  uint32_t color{0xffffffff}; // ARGB
+  float u{}, v{};
+};
+struct Texture {
+  uint32_t width{}, height{};
+  std::vector<uint8_t> rgba;
+};
+struct TextureStage {
+  std::shared_ptr<const Texture> texture;
+  Matrix uvTransform{Identity};
+  uint32_t wrapS{}, wrapT{}; // GX wrap
+  bool linear{true};
+  bool projectedUV{};
+};
+struct HighlightVertex {
+  Vertex base;
+  float u{}, v{};
+};
+// A GX selector names one already-composed position matrix. An explicit
+// weight lets Remix process the draw through its indexed skinning path.
+struct BlendVertex {
+  float x, y, z, weight;
+  std::array<uint8_t, 4> indices;
+  float nx, ny, nz;
+  uint32_t color;
+  float u, v, u1, v1;
+};
+struct BlendBatch {
+  // The general runtime's hardware raster path uploads slots 0..7.
+  static constexpr unsigned Capacity = 8;
+  std::array<uint8_t, Capacity> slots{};
+  unsigned count{}, firstVertex{}, vertexCount{}, firstIndex{}, indexCount{};
+};
+struct MatrixPalette {
+  std::array<Matrix, 10> modelView;
+  unsigned count{};
+  std::vector<BlendVertex> vertices;
+  std::vector<BlendBatch> batches; // Empty when the whole palette fits.
+};
+// Optional multiplicative mask before the highlight. It shares the base
+// vertex UVs but has its own transform and sampler.
+struct ShadeMask {
+  TextureStage stage;
+  uint32_t map{};
+};
+struct Highlight {
+  TextureStage stage;
+  uint32_t map{}, rgb{};
+  std::unique_ptr<ShadeMask> shade;
+  std::vector<HighlightVertex> vertices;
+};
+struct TextureTint {
+  uint32_t low{}, high{}; // RGB at black and white texels
+  uint8_t diffuseScale{}; // 0 skips the subsequent raster colour multiply
+  uint32_t subtract{}; // signed TEV offset applied after interpolation
+  bool useRasterAlpha{}; // texture supplies coverage only
+};
+struct Draw {
+  // Exactly one vertex stream is populated. Ordinary draws retain the TEX1 stride.
+  std::vector<Vertex> vertices;
+  std::unique_ptr<Highlight> highlight;
+  std::unique_ptr<MatrixPalette> palette;
+  auto vertex_count() const noexcept {
+    if (palette) return palette->vertices.size();
+    return highlight ? highlight->vertices.size() : vertices.size();
+  }
+  std::vector<uint16_t> indices; // triangle list
+  Matrix modelView{Identity}, projection{Identity}; // projection already converted to forward [0,1] Z
+  bool perspective{};
+  TextureStage base;
+  float x{}, y{}, width{}, height{}, minZ{}, maxZ{1.f};
+  int32_t scissorX{}, scissorY{};
+  uint32_t scissorWidth{}, scissorHeight{};
+  uint32_t cull{}, blendMode{}, srcBlend{}, dstBlend{}, depthFunc{}; // numeric GX enum values
+  bool depthTest{}, depthWrite{}, colorWrite{}, alphaWrite{};
+  uint32_t alphaFunc{7}, alphaRef{}; // GX compare, 7 = always
+  std::optional<TextureTint> tint;
+  std::optional<uint8_t> textureAlphaFactor; // independent of vertex colour and texture bytes
+};
+
+bool initialize(SDL_Window* window, bool vsync) noexcept;
+bool active() noexcept;
+bool indexed_blending() noexcept;
+void shutdown() noexcept;
+void set_vsync(bool vsync) noexcept;
+bool begin_frame(uint32_t width, uint32_t height) noexcept;
+void set_view(const Matrix& view) noexcept; // main thread, before replay
+void enqueue(Draw&& draw) noexcept; // FIFO consumer
+void replay() noexcept; // after FIFO drain
+IDirect3DDevice9Ex* device() noexcept;
+void end_frame() noexcept;
+bool offscreen() noexcept;
+void set_offscreen(bool enabled) noexcept;
+[[nodiscard]] bool bind_texture(Draw& draw, uint32_t map) noexcept;
+void trim_textures() noexcept;
+void invalidate_textures() noexcept;
+void clear_textures() noexcept;
+void frame_size(uint32_t& width, uint32_t& height) noexcept;
+} // namespace aurora::d3d9

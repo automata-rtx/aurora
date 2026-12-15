@@ -27,6 +27,7 @@ typedef enum {
   BACKEND_OPENGLES,
   BACKEND_WEBGPU,
   BACKEND_NULL,
+  BACKEND_D3D9,
 } AuroraBackend;
 
 typedef enum {
@@ -140,6 +141,9 @@ void aurora_set_resampler(AuroraSampler sampler);
 void aurora_set_timescale(float scale);
 
 AuroraBackend aurora_get_backend();
+// Provide the presented world view before Aurora replays this frame's GX commands.
+// The twelve floats are copied immediately. Other backends ignore the call.
+void aurora_d3d9_set_view(const float* rowMajor3x4);
 const AuroraBackend* aurora_get_available_backends(size_t* count);
 float aurora_get_timescale();
 

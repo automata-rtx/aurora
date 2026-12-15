@@ -1,5 +1,8 @@
 #include "gx.hpp"
 #include "__gx.h"
+#ifdef AURORA_D3D9
+#include "../../d3d9/backend.hpp"
+#endif
 
 #include "../../gfx/tex_copy_conv.hpp"
 #include "../../gfx/texture.hpp"
@@ -34,6 +37,14 @@ aurora::Vec2<uint32_t> scale_copy_dst(u32 logicalWidth, u32 logicalHeight) {
 
 namespace aurora::gx {
 void copy_tex(const void* dest, GXBool clear) noexcept {
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    // A GPU copy destination is not CPU-backed GX data. Keep its identity until
+    // GXDestroyCopyTex, even when this backend cannot yet sample the copy.
+    ++g_gxState.copyTextures[dest].revision;
+    return;
+  }
+#endif
   const auto rect = map_logical_scissor(g_gxState.texCopySrc);
   const auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
   const auto texCopyFmt = g_gxState.texCopyFmt;

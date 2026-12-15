@@ -1,4 +1,7 @@
 #include "gpu.hpp"
+#ifdef AURORA_D3D9
+#include "../d3d9/backend.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1190,6 +1193,12 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uin
 } // namespace aurora::webgpu
 
 void aurora_enable_vsync(const bool enabled) {
+#ifdef AURORA_D3D9
+  if (aurora::d3d9::active()) {
+    aurora::d3d9::set_vsync(enabled);
+    return;
+  }
+#endif
   aurora::webgpu::g_vsyncEnabled.store(enabled, std::memory_order_release);
   aurora::webgpu::g_graphicsConfig.surfaceConfiguration.presentMode =
       aurora::webgpu::select_present_mode(aurora::webgpu::g_surfaceCapabilities);

@@ -3,14 +3,25 @@
 
 #include "WebGPURenderInterface.hpp"
 #include "SystemInterface_Aurora.h"
+#ifdef AURORA_D3D9
+#include "../d3d9/backend.hpp"
+#include "D3D9RenderInterface.hpp"
+#endif
 
 namespace Backend {
 
-aurora::rmlui::WebGPURenderInterface* g_RenderInterface = nullptr;
+Rml::RenderInterface* g_RenderInterface = nullptr;
 aurora::rmlui::SystemInterface_Aurora* g_SystemInterface = nullptr;
 
 bool Initialize(const char* window_name, int width, int height, bool allow_resize) {
-  g_RenderInterface = new aurora::rmlui::WebGPURenderInterface();
+#ifdef AURORA_D3D9
+  if (aurora::d3d9::active()) {
+    g_RenderInterface = new aurora::rmlui::D3D9RenderInterface();
+  } else
+#endif
+  {
+    g_RenderInterface = new aurora::rmlui::WebGPURenderInterface();
+  }
   g_SystemInterface = new aurora::rmlui::SystemInterface_Aurora();
   return true;
 }
@@ -18,6 +29,8 @@ bool Initialize(const char* window_name, int width, int height, bool allow_resiz
 void Shutdown() {
   delete g_SystemInterface;
   delete g_RenderInterface;
+  g_SystemInterface = nullptr;
+  g_RenderInterface = nullptr;
 }
 
 Rml::SystemInterface* GetSystemInterface() { return g_SystemInterface; }

@@ -513,7 +513,7 @@ static std::vector<Rml::byte> generate_mips(std::span<Rml::byte const> source, u
   return mipmapped;
 }
 
-Rml::TextureHandle WebGPURenderInterface::LoadTexture(Rml::Vector2i& dimensions, const Rml::String& source) {
+Rml::TextureHandle load_ui_texture(Rml::Vector2i& dimensions, const Rml::String& source, const TextureUpload& upload) {
   if (const auto runtimeTexture = load_runtime_texture(source)) {
     constexpr size_t texelSize = 4;
     size_t size = static_cast<size_t>(runtimeTexture->width) * static_cast<size_t>(runtimeTexture->height) * texelSize;
@@ -536,18 +536,9 @@ Rml::TextureHandle WebGPURenderInterface::LoadTexture(Rml::Vector2i& dimensions,
       texels = premultiplied.data();
     }
 
-    std::vector<Rml::byte> mipmapped;
-    uint32_t mipmapLevels = 1;
-    if (runtimeTexture->generateMipmaps) {
-      mipmapped = generate_mips(std::span(texels, size), runtimeTexture->width, runtimeTexture->height, mipmapLevels);
-
-      texels = mipmapped.data();
-      size = mipmapped.size();
-    }
-
     dimensions.x = static_cast<int>(runtimeTexture->width);
     dimensions.y = static_cast<int>(runtimeTexture->height);
-    return GenerateTexture({texels, size}, dimensions, mipmapLevels);
+    return upload({texels, size}, dimensions, runtimeTexture->generateMipmaps);
   }
 
   // load texels from image source
@@ -559,7 +550,18 @@ Rml::TextureHandle WebGPURenderInterface::LoadTexture(Rml::Vector2i& dimensions,
 
   dimensions.x = static_cast<int>(image.width);
   dimensions.y = static_cast<int>(image.height);
-  return GenerateTexture({image.data.get(), image.size}, dimensions);
+  return upload({image.data.get(), image.size}, dimensions, false);
+}
+
+Rml::TextureHandle WebGPURenderInterface::LoadTexture(Rml::Vector2i& dimensions, const Rml::String& source) {
+  return load_ui_texture(dimensions, source, [this](Rml::Span<const Rml::byte> texels, Rml::Vector2i size, bool mips) {
+    if (!mips) {
+      return GenerateTexture(texels, size);
+    }
+    uint32_t levels = 1;
+    const auto mipmapped = generate_mips({texels.data(), texels.size()}, size.x, size.y, levels);
+    return GenerateTexture({mipmapped.data(), mipmapped.size()}, size, levels);
+  });
 }
 
 Rml::TextureHandle WebGPURenderInterface::GenerateTexture(Rml::Span<const Rml::byte> source,

@@ -15,6 +15,13 @@ add_library(aurora_core STATIC
         lib/window.cpp
 )
 add_library(aurora::core ALIAS aurora_core)
+if (AURORA_ENABLE_D3D9)
+    target_sources(aurora_core PRIVATE lib/d3d9/device.cpp)
+    target_compile_definitions(aurora_core PRIVATE AURORA_D3D9)
+    if (AURORA_ENABLE_RMLUI)
+        target_sources(aurora_core PRIVATE lib/rmlui/D3D9RenderInterface.cpp)
+    endif ()
+endif ()
 set_target_properties(aurora_core PROPERTIES FOLDER "aurora")
 
 target_compile_definitions(aurora_core PUBLIC AURORA TARGET_PC=1)

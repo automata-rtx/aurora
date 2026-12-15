@@ -1,4 +1,7 @@
 #include "frame.hpp"
+#ifdef AURORA_D3D9
+#include "../d3d9/backend.hpp"
+#endif
 
 #include "depth_peek.hpp"
 #include "pipeline_cache.hpp"
@@ -305,7 +308,14 @@ RenderTargetLayout scene_render_target_layout() noexcept {
   return layout;
 }
 
-bool uses_reversed_z() noexcept { return gx::UseReversedZ; }
+bool uses_reversed_z() noexcept {
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    return false;
+  }
+#endif
+  return gx::UseReversedZ;
+}
 
 DrawTypeId register_draw_type(const DrawTypeDescriptor& desc) {
   if (desc.draw == nullptr) {

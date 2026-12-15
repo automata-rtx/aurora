@@ -1,4 +1,7 @@
 #include "gx.hpp"
+#ifdef AURORA_D3D9
+#include "../d3d9/backend.hpp"
+#endif
 
 #include "pipeline.hpp"
 #include "texture.hpp"
@@ -311,6 +314,11 @@ void set_render_viewport(const gfx::Viewport& viewport) noexcept {
     g_gxState.dirty |= DirtyUniform;
   }
   g_gxState.renderViewport = viewport;
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    return;
+  }
+#endif
   gfx::set_viewport(viewport);
 }
 
@@ -321,6 +329,11 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept {
 
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept {
   g_gxState.renderScissor = scissor;
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    return;
+  }
+#endif
   gfx::set_scissor(scissor);
 }
 

@@ -2,6 +2,7 @@
 
 #include "gfx/frame_packet.hpp"
 #include "gfx/recording.hpp"
+#include "gfx/resources.hpp"
 #include "gfx/texture.hpp"
 #include "webgpu/gpu.hpp"
 
@@ -17,6 +18,9 @@ constexpr auto DepthFormat = wgpu::TextureFormat::Depth24Plus;
 class GfxRecordingTest : public ::testing::Test {
 protected:
   void SetUp() override {
+    // No device is created here. Dawn's undefined limit is not a valid
+    // alignment for a second copy uniform in the same recording.
+    detail::resources().limits.minUniformBufferOffsetAlignment = 256;
     webgpu::g_graphicsConfig.surfaceConfiguration.format = ColorFormat;
     webgpu::g_graphicsConfig.depthFormat = DepthFormat;
     webgpu::g_graphicsConfig.msaaSamples = 1;
@@ -37,6 +41,7 @@ protected:
       detail::end_recording();
     }
     detail::shutdown_recording();
+    detail::resources().limits.minUniformBufferOffsetAlignment = previousAlignment;
   }
 
   void seed(uint32_t width, uint32_t height) {
@@ -58,6 +63,7 @@ protected:
   }
 
   detail::FramePacket frame;
+  const uint32_t previousAlignment = detail::resources().limits.minUniformBufferOffsetAlignment;
   bool recordingActive = true;
 };
 

@@ -1,4 +1,7 @@
 #include "recording.hpp"
+#ifdef AURORA_D3D9
+#include "../d3d9/backend.hpp"
+#endif
 
 #include "encoding.hpp"
 #include "frame.hpp"
@@ -790,6 +793,13 @@ gx::DrawData* get_last_draw_command() {
 }
 
 Vec2<uint32_t> get_render_target_size() noexcept {
+#ifdef AURORA_D3D9
+  if (d3d9::active()) {
+    uint32_t width{}, height{};
+    d3d9::frame_size(width, height);
+    return {width, height};
+  }
+#endif
   if (g_recorder.currentRenderPass < current_render_passes().size()) {
     const auto& size =
         current_render_passes()[g_recorder.currentRenderPass].colorAttachments[SceneColorAttachmentIndex].size;

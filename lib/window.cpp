@@ -123,7 +123,9 @@ void resize_swapchain() noexcept {
     SDL_SetRenderScale(g_renderer, size.scale, size.scale);
   }
 #ifdef AURORA_ENABLE_GX
-  webgpu::resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height);
+  if (aurora_get_backend() != BACKEND_D3D9) {
+    webgpu::resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height);
+  }
 #endif
 }
 
@@ -265,7 +267,9 @@ void process_event(SDL_Event& event) {
     } else if (event.type == g_sdlCustomEventsStart + CustomEvent::RefreshSurface) {
       // Refresh surface (vsync changed)
 #ifdef AURORA_ENABLE_GX
-      webgpu::refresh_surface(false);
+      if (aurora_get_backend() != BACKEND_D3D9) {
+        webgpu::refresh_surface(false);
+      }
 #endif
     }
     break;
