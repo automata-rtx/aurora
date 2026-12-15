@@ -17,6 +17,8 @@ option(AURORA_CACHE_USE_ZSTD "Compress WebGPU cache entries with zstd" ON)
 include(CMakeDependentOption)
 cmake_dependent_option(AURORA_ENABLE_D3D9 "Build the experimental Windows D3D9Ex fixed-function backend"
   ON "WIN32;AURORA_ENABLE_GX;CMAKE_SIZEOF_VOID_P EQUAL 8" OFF)
+cmake_dependent_option(AURORA_REMIX_LIGHT_TEST "Run the Ordon SDK light regression in-game"
+  OFF "AURORA_ENABLE_D3D9" OFF)
 cmake_dependent_option(AURORA_ENABLE_EXAMPLES "Enable examples" ON "CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR" OFF)
 cmake_dependent_option(AURORA_ENABLE_TESTS "Enable tests" ON "NOT CMAKE_CROSSCOMPILING" OFF)
 

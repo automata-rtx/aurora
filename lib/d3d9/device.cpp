@@ -9,16 +9,24 @@
 #include <d3d9.h>
 #include <DirectXMath.h>
 #include <wrl/client.h>
+#ifdef AURORA_REMIX_SDK
+#include <remix/remix_c.h>
+#endif
 
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_video.h>
 #include <dolphin/gx/GXEnum.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <unordered_map>
 #include <utility>
+
+#ifdef AURORA_REMIX_LIGHT_TEST
+#include "../../tests/remix_light_test.hpp"
+#endif
 
 namespace aurora::d3d9 {
 namespace {
@@ -35,6 +43,13 @@ struct CachedTexture {
 std::vector<Draw> s_draws;
 bool s_offscreen{};
 HMODULE s_module{};
+FARPROC s_initializeRemix{};
+#ifdef AURORA_REMIX_SDK
+remixapi_Interface s_remix{}; // Published only after successful device registration.
+#endif
+#ifdef AURORA_REMIX_LIGHT_TEST
+RemixLightTest s_lightTest;
+#endif
 ComPtr<IDirect3D9Ex> s_api;
 ComPtr<IDirect3DDevice9Ex> s_device;
 std::unordered_map<const Texture*, CachedTexture> s_textures;
@@ -42,6 +57,8 @@ D3DPRESENT_PARAMETERS s_params{};
 bool s_vsync{}, s_reset{}, s_inScene{};
 bool s_indexedBlend{};
 Matrix s_view{Identity};
+std::array<D3DLIGHT9, 2> s_directionalLights{};
+std::array<bool, s_directionalLights.size()> s_lightEnabled{};
 unsigned s_errors{};
 
 bool check(HRESULT hr, const char* operation) noexcept {
@@ -57,23 +74,48 @@ bool check(HRESULT hr, const char* operation) noexcept {
 
 DWORD interval() noexcept { return s_vsync ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE; }
 
+#ifdef AURORA_REMIX_SDK
+remixapi_Interface probe_remix() noexcept {
+  if (!s_initializeRemix) {
+    return {};
+  }
+  remixapi_InitializeLibraryInfo info{};
+  info.sType = REMIXAPI_STRUCT_TYPE_INITIALIZE_LIBRARY_INFO;
+  info.version = REMIXAPI_VERSION_MAKE(REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR, REMIXAPI_VERSION_PATCH);
+  remixapi_Interface sdk{};
+  const auto result = reinterpret_cast<PFN_remixapi_InitializeLibrary>(s_initializeRemix)(&info, &sdk);
+  if (result != REMIXAPI_ERROR_CODE_SUCCESS || !sdk.dxvk_RegisterD3D9Device || !sdk.Shutdown) {
+    Log.warn("Remix SDK unavailable (initialize {}, register {}, shutdown {})", static_cast<uint32_t>(result),
+             sdk.dxvk_RegisterD3D9Device != nullptr, sdk.Shutdown != nullptr);
+    return {};
+  }
+  return sdk;
+}
+#endif
+
 bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
   // Both system D3D9 and app-local Remix expose the ordinary Ex factory. The SDK
   // factory would disable conversion of these native fixed-function draws.
-  s_module = LoadLibraryExW(L"d3d9.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!s_module) {
-    Log.error("Cannot load d3d9.dll (Win32 error {})", GetLastError());
-    return false;
+    s_module = LoadLibraryExW(L"d3d9.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!s_module) {
+      Log.error("Cannot load d3d9.dll (Win32 error {})", GetLastError());
+      return false;
+    }
+    s_initializeRemix = GetProcAddress(s_module, "remixapi_InitializeLibrary");
   }
   char path[32768]{};
   GetModuleFileNameA(s_module, path, sizeof(path));
-  const bool remix = GetProcAddress(s_module, "remixapi_InitializeLibrary") != nullptr;
-  Log.info("Loaded {} (Remix export {}, SDK disconnected)", path, remix);
+  const bool remix = s_initializeRemix != nullptr;
+  Log.info("Loaded {} (Remix export {})", path, remix);
   const auto create = reinterpret_cast<decltype(&Direct3DCreate9Ex)>(GetProcAddress(s_module, "Direct3DCreate9Ex"));
   if (!create) {
     Log.error("Direct3DCreate9Ex unavailable");
     return false;
   }
+#ifdef AURORA_REMIX_SDK
+  const auto sdk = probe_remix();
+#endif
   if (!check(create(D3D_SDK_VERSION, &s_api), "Direct3DCreate9Ex")) {
     return false;
   }
@@ -97,6 +139,18 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
              "CreateDeviceEx")) {
     return false;
   }
+#ifdef AURORA_REMIX_SDK
+  if (sdk.dxvk_RegisterD3D9Device) {
+    const auto result = sdk.dxvk_RegisterD3D9Device(s_device.Get());
+    if (result == REMIXAPI_ERROR_CODE_SUCCESS) {
+      s_remix = sdk;
+      Log.info("Registered D3D9Ex device with Remix SDK {}.{}.{}", REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR,
+               REMIXAPI_VERSION_PATCH);
+    } else {
+      Log.warn("Remix SDK registration failed ({}), continuing with D3D9Ex", static_cast<uint32_t>(result));
+    }
+  }
+#endif
   D3DADAPTER_IDENTIFIER9 adapter{};
   D3DCAPS9 caps{};
   s_indexedBlend = remix && SUCCEEDED(s_device->GetDeviceCaps(&caps)) &&
@@ -377,6 +431,15 @@ bool indexed_blending() noexcept { return s_indexedBlend; }
 IDirect3DDevice9Ex* device() noexcept { return s_device.Get(); }
 void set_vsync(bool vsync) noexcept { s_vsync = vsync; }
 void set_view(const Matrix& view) noexcept { s_view = view; }
+void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept {
+  if (slot >= s_directionalLights.size()) {
+    return;
+  }
+  auto& light = s_directionalLights[slot];
+  light.Type = D3DLIGHT_DIRECTIONAL;
+  light.Direction = {x, y, z};
+  light.Diffuse = {r, g, b, 1.f};
+}
 void enqueue(Draw&& draw) noexcept { s_draws.emplace_back(std::move(draw)); }
 bool offscreen() noexcept { return s_offscreen; }
 void set_offscreen(bool enabled) noexcept { s_offscreen = enabled; }
@@ -407,10 +470,27 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
     return false;
   }
   s_inScene = true;
+  s_directionalLights = {};
+#ifdef AURORA_REMIX_LIGHT_TEST
+  s_lightTest.begin(s_remix);
+#endif
   return true;
 }
 
 void replay() noexcept {
+#ifndef AURORA_REMIX_LIGHT_TEST
+  // Remix reads legacy lights even with D3DRS_LIGHTING off. Keep the isolated
+  // SDK light test independent and discard stale state on UI-only frames too.
+  if (s_inScene && s_initializeRemix) {
+    for (unsigned slot = 0; slot < s_directionalLights.size(); ++slot) {
+      const auto& light = s_directionalLights[slot];
+      const bool enabled = light.Type == D3DLIGHT_DIRECTIONAL && check(s_device->SetLight(slot, &light), "SetLight");
+      if ((enabled || s_lightEnabled[slot]) && check(s_device->LightEnable(slot, enabled), "LightEnable")) {
+        s_lightEnabled[slot] = enabled;
+      }
+    }
+  }
+#endif
   // Release expired revisions on UI-only frames too. A failed upload can retry
   // next frame without repeating the same allocation for every use this frame.
   std::erase_if(s_textures, [](const auto& pair) { return !pair.second.image || pair.second.source.expired(); });
@@ -532,6 +612,9 @@ void end_frame() noexcept {
     s_reset = true;
     return;
   }
+#ifdef AURORA_REMIX_LIGHT_TEST
+  s_lightTest.measure(s_remix, s_device.Get());
+#endif
   const HRESULT hr = s_device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0);
   s_reset = !check(hr, "PresentEx") || hr == S_PRESENT_MODE_CHANGED;
 }
@@ -542,13 +625,32 @@ void shutdown() noexcept {
   }
   s_draws.clear();
   s_textures.clear();
+#ifdef AURORA_REMIX_LIGHT_TEST
+  s_lightTest.shutdown(s_remix);
+#endif
+#ifdef AURORA_REMIX_SDK
+  if (s_remix.Shutdown) {
+    // This SDK releases the registered device and its parent to zero.
+    const auto shutdown = s_remix.Shutdown;
+    s_remix = {};
+    s_device.Detach();
+    s_api.Detach();
+    const auto result = shutdown();
+    if (result != REMIXAPI_ERROR_CODE_SUCCESS) {
+      Log.warn("Remix SDK shutdown failed ({})", static_cast<uint32_t>(result));
+    }
+  }
+#endif
   s_device.Reset();
   s_api.Reset();
-  if (s_module) {
+  // Explicit unload can hang after Remix device destruction, even without SDK registration.
+  // Retain one module reference until process exit and reuse it on recreation.
+  if (s_module && !s_initializeRemix) {
     FreeLibrary(std::exchange(s_module, nullptr));
   }
   s_params = {};
   s_view = Identity;
+  s_lightEnabled = {};
   s_offscreen = s_inScene = s_reset = s_indexedBlend = false;
   s_errors = 0;
 }

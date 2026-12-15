@@ -1,4 +1,5 @@
 #include <aurora/aurora.h>
+#include <aurora/d3d9.h>
 #include <aurora/time.hpp>
 #ifdef AURORA_D3D9
 #include "d3d9/backend.hpp"
@@ -521,6 +522,16 @@ void aurora::d3d9::frame_size(uint32_t& width, uint32_t& height) noexcept {
 #endif
 
 // C API bindings
+#ifdef AURORA_D3D9
+void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) {
+  if (aurora::d3d9::active()) {
+    aurora::d3d9::set_directional_light(slot, x, y, z, r, g, b);
+  }
+}
+#else
+void aurora_d3d9_set_directional_light(unsigned, float, float, float, float, float, float) {}
+#endif
+
 void aurora_d3d9_set_view(const float* view) {
 #ifdef AURORA_D3D9
   if (view && aurora::d3d9::active()) {

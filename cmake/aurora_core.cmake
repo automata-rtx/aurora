@@ -18,6 +18,18 @@ add_library(aurora::core ALIAS aurora_core)
 if (AURORA_ENABLE_D3D9)
     target_sources(aurora_core PRIVATE lib/d3d9/device.cpp)
     target_compile_definitions(aurora_core PRIVATE AURORA_D3D9)
+    # The umbrella checkout pins the matching SDK. Standalone builds only need D3D9.
+    set(_remix_include "${CMAKE_CURRENT_SOURCE_DIR}/../../../dxvk-remix/public/include")
+    if (EXISTS "${_remix_include}/remix/remix_c.h")
+        set_source_files_properties(lib/d3d9/device.cpp PROPERTIES
+            INCLUDE_DIRECTORIES "${_remix_include}"
+            COMPILE_DEFINITIONS AURORA_REMIX_SDK)
+        if (AURORA_REMIX_LIGHT_TEST)
+            set_property(SOURCE lib/d3d9/device.cpp APPEND PROPERTY COMPILE_DEFINITIONS AURORA_REMIX_LIGHT_TEST)
+        endif ()
+    elseif (AURORA_REMIX_LIGHT_TEST)
+        message(FATAL_ERROR "The light test requires the pinned Remix header in ${_remix_include}")
+    endif ()
     if (AURORA_ENABLE_RMLUI)
         target_sources(aurora_core PRIVATE lib/rmlui/D3D9RenderInterface.cpp)
     endif ()

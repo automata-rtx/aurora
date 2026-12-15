@@ -104,6 +104,7 @@ void shutdown() noexcept;
 void set_vsync(bool vsync) noexcept;
 bool begin_frame(uint32_t width, uint32_t height) noexcept;
 void set_view(const Matrix& view) noexcept; // main thread, before replay
+void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept;
 void enqueue(Draw&& draw) noexcept; // FIFO consumer
 void replay() noexcept; // after FIFO drain
 IDirect3DDevice9Ex* device() noexcept;
