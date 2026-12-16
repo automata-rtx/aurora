@@ -547,6 +547,103 @@ bool unit_add(const TevStage& stage) {
          simple_add(stage.alphaOp) && stage.alphaOp.scale == GX_CS_SCALE_1;
 }
 
+// Match the TEV recipes, never a room, texture name or size. In particular
+// the same intensity image drives both additive detail and the multiply.
+bool water_material(d3d9::Draw& draw, const GXState& state, GXTexMapID map, const Layout& layout,
+                    const TexGen& baseGen, TexGen& secondGen) {
+  using d3d9::WaterRole;
+  using d3d9::WaterVariant;
+  if (draw.sky || !draw.perspective || !draw.depthTest || draw.depthWrite || !draw.colorWrite ||
+      state.blendMode != GX_BM_BLEND || !state.numTevStages || state.numTevStages > 3) return false;
+  const auto& first = state.tevStages[0];
+  const auto& second = state.tevStages[1];
+  const auto& last = state.tevStages[state.numTevStages - 1];
+  if (first.channelId != GX_COLOR0A0 || state.tevSwapTable[0]) return false;
+  for (u32 i = 0; i < state.numTevStages; ++i) {
+    const auto& stage = state.tevStages[i];
+    if (stage.tevSwapRas != GX_TEV_SWAP0 || stage.tevSwapTex != GX_TEV_SWAP0 ||
+        !simple_add(stage.alphaOp) || stage.alphaOp.scale != GX_CS_SCALE_1) return false;
+  }
+  const bool sourceAlpha = state.blendFacSrc == GX_BL_SRCALPHA;
+  if (state.numTevStages == 1) {
+    // River multiply has no mask. The vertex alpha darkens the centre.
+    if (map != GX_TEXMAP_NULL || state.blendFacSrc != GX_BL_ZERO || state.blendFacDst != GX_BL_SRCCLR ||
+        first.texMapId != GX_TEXMAP_NULL || !unit_add(first) || first.kcSel != GX_TEV_KCSEL_K1 ||
+        first.colorPass != ColorPass{GX_CC_ONE, GX_CC_ZERO, GX_CC_RASA, GX_CC_KONST} ||
+        first.alphaPass != AlphaPass{GX_CA_RASA, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO}) return false;
+    draw.water = WaterRole::Shimmer;
+    draw.waterColor = material_color(state.kcolors[1]);
+    return true;
+  }
+  if (map != GX_TEXMAP0 || first.texMapId != map || first.texCoordId != GX_TEXCOORD0 ||
+      state.loadedTextures[0].format() != GX_TF_I4 || !baseGen.separate || baseGen.config.src != GX_TG_TEX0)
+    return false;
+  if (sourceAlpha && state.blendFacDst == GX_BL_INVSRCALPHA) {
+    // The texture is an inverted opacity mask. The pond variant also
+    // weights the A1 term by vertex alpha before the intermediate clamp.
+    const bool pond = state.numTevStages == 3;
+    if (state.numIndStages || !plain_sample(state, first) || !unit_add(first) || !unit_add(second) ||
+        !unit_add(last) || !first.alphaOp.clamp || !second.colorOp.clamp ||
+        first.colorPass != ColorPass{GX_CC_ZERO, GX_CC_RASC, GX_CC_C1, GX_CC_ZERO} ||
+        second.colorPass != ColorPass{GX_CC_KONST, GX_CC_ONE, GX_CC_CPREV, GX_CC_C0} ||
+        second.kcSel != GX_TEV_KCSEL_K0 || last.texMapId != GX_TEXMAP_NULL ||
+        last.kaSel != GX_TEV_KASEL_K3_A ||
+        last.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_KONST, GX_CA_APREV, GX_CA_ZERO} ||
+        (material_color(state.kcolors[0]) & 0xffffff) || constant_rgb(state, second, GX_CC_C0) != 0u) return false;
+    if (pond) {
+      if (first.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_RASA, GX_CA_A1, GX_CA_ZERO} ||
+          !second.alphaOp.clamp || !plain_sample(state, second) || second.texMapId != map ||
+          second.texCoordId != first.texCoordId ||
+          second.alphaPass != AlphaPass{GX_CA_RASA, GX_CA_ZERO, GX_CA_TEXA, GX_CA_APREV} ||
+          last.colorPass != ColorPass{GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV}) return false;
+    } else if (first.alphaPass != AlphaPass{GX_CA_RASA, GX_CA_ZERO, GX_CA_TEXA, GX_CA_A1}) return false;
+    draw.water = WaterRole::Murk;
+    draw.waterVariant = pond ? WaterVariant::VertexMurk : WaterVariant::Default;
+    draw.waterColor = material_color(state.colorRegs[GX_TEVREG1]);
+    draw.waterOpacity = static_cast<u8>(material_color(state.kcolors[3]) >> 24);
+    return true;
+  }
+  if (state.numTevStages != 2 || second.texMapId != GX_TEXMAP1 || second.texCoordId != GX_TEXCOORD1 ||
+      state.loadedTextures[1].format() != GX_TF_I4) return false;
+  d3d9::TextureStage stage;
+  secondGen.setup(stage, state, layout, second.texCoordId);
+  if (!secondGen.separate || secondGen.config.src != GX_TG_TEX0) return false;
+  if (state.blendFacSrc == GX_BL_DSTCLR && state.blendFacDst == GX_BL_ZERO) {
+    // The one-mask fallback has already validated the R8 comparison,
+    // scale, colour arguments and floor. Preserve it if upload fails.
+    if (!draw.tint || second.colorOp.op != GX_TEV_COMP_R8_GT || first.kcSel != GX_TEV_KCSEL_7_8 ||
+        second.kcSel != GX_TEV_KCSEL_K1 || first.kaSel != GX_TEV_KASEL_K3_A ||
+        first.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_KONST, GX_CA_RASA, GX_CA_ZERO} ||
+        second.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV}) return false;
+    draw.water = WaterRole::Shimmer;
+    draw.waterColor = material_color(state.kcolors[1]);
+    draw.waterOpacity = static_cast<u8>(material_color(state.kcolors[3]) >> 24);
+  } else if (sourceAlpha && state.blendFacDst == GX_BL_ONE) {
+    if (!simple_add(first.colorOp) || !simple_add(second.colorOp) || second.alphaOp.clamp ||
+        first.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_RASA, GX_CA_TEXA, GX_CA_ZERO} ||
+        second.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_APREV, GX_CA_TEXA, GX_CA_KONST} ||
+        (second.kaSel != GX_TEV_KASEL_7_8 && second.kaSel != GX_TEV_KASEL_6_8)) return false;
+    if (first.colorPass == ColorPass{GX_CC_ZERO, GX_CC_RASC, GX_CC_TEXC, GX_CC_ZERO} &&
+        first.colorOp.scale == GX_CS_SCALE_2 && first.colorOp.clamp && second.colorOp.scale == GX_CS_SCALE_4 &&
+        second.colorOp.clamp && second.colorPass == ColorPass{GX_CC_ZERO, GX_CC_C1, GX_CC_CPREV, GX_CC_ZERO}) {
+      draw.waterVariant = WaterVariant::ScaledRaster;
+    } else {
+      const auto& c = first.colorPass;
+      if (!unit_add(first) || !unit_add(second) || c.a != GX_CC_ZERO || c.c != GX_CC_ONE || c.d != GX_CC_ZERO ||
+          (c.b != GX_CC_RASC && c.b != GX_CC_RASA) || constant_rgb(state, second, GX_CC_C0) != 0u ||
+          second.colorPass != ColorPass{GX_CC_ZERO, GX_CC_C1, GX_CC_CPREV, GX_CC_C0}) return false;
+      if (c.b == GX_CC_RASA) draw.waterVariant = WaterVariant::RasterAlpha;
+    }
+    draw.water = WaterRole::Additive;
+    draw.waterColor = material_color(state.colorRegs[GX_TEVREG1]);
+    draw.waterOpacity = second.kaSel == GX_TEV_KASEL_7_8 ? 223 : 191;
+  } else return false;
+  draw.secondary = std::make_unique<d3d9::SecondaryTexture>();
+  draw.secondary->map = second.texMapId;
+  draw.secondary->stage = std::move(stage);
+  return true;
+}
+
 // Large translucent shells can colour their two sides independently of the
 // textures used for coverage. Keep that colour in TFACTOR so even black
 // survives Remix's normalization of vertex RGB. Never change the mesh or UVs.
@@ -910,6 +1007,13 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
   raster_state(draw, state);
   Material material;
   material.select(state, map);
+  // The orthographic trim pass writes literal zero with blending disabled.
+  // No texture or vertex colour contributes, so the white modulation default is wrong.
+  if (!draw.perspective && state.blendMode == GX_BM_NONE && state.numTevStages == 1 &&
+      map == GX_TEXMAP_NULL && unit_add(state.tevStages[0]) &&
+      state.tevStages[0].colorPass == ColorPass{} && state.tevStages[0].alphaPass == AlphaPass{}) {
+    material.constant = 0;
+  }
   draw.tint = texture_tint(state, map);
   if (!sky && !draw.tint) draw.tint = blended_tint(state, map);
   draw.textureAlphaFactor = texture_alpha_factor(state, map);
@@ -953,7 +1057,9 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
   }
 
   TexGen secondGen;
-  if (state.numTevStages == 3) {
+  if (water_material(draw, state, map, layout, texgen, secondGen)) {
+    draw.textureAlphaFactor.reset();
+  } else if (state.numTevStages == 3) {
     if (!sky || (!sky_clouds(draw, state, layout, secondGen) &&
                  !sky_masks(draw, state, layout, texgen, secondGen))) {
       shaded_highlight(draw, map, state, layout, texgen, secondGen);

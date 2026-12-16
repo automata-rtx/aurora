@@ -1,5 +1,7 @@
 #include "backend.hpp"
 #include "texture.hpp"
+#include "water_normal.hpp"
+#include "water.hpp"
 #include "../logging.hpp"
 
 #ifndef NOMINMAX
@@ -34,9 +36,19 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr Module Log{"d3d9"};
 
+struct RippleSettings {
+  int strength{100};
+  int smoothing{};
+  bool operator==(const RippleSettings&) const = default;
+};
+RippleSettings s_rippleSettings;
+float s_rippleScale = 1.f;
+
 struct CachedTexture {
   std::weak_ptr<const Texture> source;
   ComPtr<IDirect3DTexture9> image;
+  ComPtr<IDirect3DTexture9> ripple;
+  RippleSettings rippleSettings;
 };
 
 // The FIFO consumer alone appends draws. Its drain barrier publishes the complete list
@@ -52,6 +64,8 @@ struct SkyBuffers {
 std::vector<SkyBuffers> s_skyBuffers;
 HMODULE s_module{};
 FARPROC s_initializeRemix{};
+using SetWater = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD);
+SetWater s_setWater{};
 #ifdef AURORA_REMIX_SDK
 remixapi_Interface s_remix{}; // Published only after successful device registration.
 #endif
@@ -64,6 +78,7 @@ std::unordered_map<const Texture*, CachedTexture> s_textures;
 D3DPRESENT_PARAMETERS s_params{};
 bool s_vsync{}, s_reset{}, s_inScene{};
 bool s_indexedBlend{};
+bool s_waterWrap{};
 Matrix s_view{Identity};
 std::array<D3DLIGHT9, 2> s_directionalLights{};
 std::array<bool, s_directionalLights.size()> s_lightEnabled{};
@@ -111,6 +126,7 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
       return false;
     }
     s_initializeRemix = GetProcAddress(s_module, "remixapi_InitializeLibrary");
+    s_setWater = reinterpret_cast<SetWater>(GetProcAddress(s_module, "DusklightWaterV1"));
   }
   char path[32768]{};
   GetModuleFileNameA(s_module, path, sizeof(path));
@@ -161,7 +177,9 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
 #endif
   D3DADAPTER_IDENTIFIER9 adapter{};
   D3DCAPS9 caps{};
-  s_indexedBlend = remix && SUCCEEDED(s_device->GetDeviceCaps(&caps)) &&
+  const bool haveCaps = SUCCEEDED(s_device->GetDeviceCaps(&caps));
+  s_waterWrap = haveCaps && caps.MaxTextureBlendStages >= 6 && (caps.PrimitiveMiscCaps & D3DPMISCCAPS_TSSARGTEMP);
+  s_indexedBlend = remix && haveCaps &&
                    caps.MaxVertexBlendMatrices >= 2 && caps.MaxVertexBlendMatrixIndex >= BlendBatch::Capacity - 1 &&
                    (caps.DeclTypes & D3DDTCAPS_UBYTE4);
   Log.info("Indexed GX matrix blending {}", s_indexedBlend);
@@ -217,6 +235,7 @@ IDirect3DTexture9* texture_for(const std::shared_ptr<const Texture>& source) noe
   }
   auto& entry = s_textures[source.get()];
   if (entry.source.lock() != source) {
+    entry.ripple.Reset();
     entry.image.Attach(upload_rgba(source->rgba, source->width, source->height));
     entry.source = source;
   }
@@ -387,7 +406,163 @@ bool submit_sky(size_t slot, const void* data, UINT stride, UINT vertices, const
   return ok;
 }
 
-bool set_material(const Draw& draw) noexcept {
+void clear_water(const Draw& draw) noexcept {
+  auto* d = s_device.Get();
+  d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_TEXTURE);
+  const bool wrap = draw.water == WaterRole::Additive && s_waterWrap;
+  if (wrap) d->SetTextureStageState(2, D3DTSS_RESULTARG, D3DTA_CURRENT);
+  DWORD last = 1;
+  if (wrap) last = 5;
+  else if (draw.water == WaterRole::Murk) last = 2;
+  else if (draw.water == WaterRole::Shimmer) last = 3;
+  for (DWORD i = 1; i <= last; ++i) disable_stage(i);
+  d->SetTexture(1, nullptr);
+  d->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+}
+
+bool set_water(const Draw& draw, IDirect3DTexture9* image) noexcept {
+  auto* d = s_device.Get();
+  bool ok = true;
+  auto stage = [&](DWORD index, D3DTEXTURESTAGESTATETYPE state, DWORD value) {
+    ok &= check(d->SetTextureStageState(index, state, value), "Water texture stage");
+  };
+  if (draw.secondary) {
+    auto* second = texture_for(draw.secondary->stage.texture);
+    if (!second) return false;
+    set_sampler(1, draw.secondary->stage);
+    ok &= check(d->SetTexture(1, second), "Water second texture");
+    stage(1, D3DTSS_TEXCOORDINDEX, 1);
+  }
+  if (image) set_sampler(0, draw.base);
+  ok &= check(d->SetRenderState(D3DRS_TEXTUREFACTOR, draw.waterColor), "Water colour");
+  auto color = [&stage](DWORD i, DWORD op, DWORD a, DWORD b = D3DTA_CURRENT) {
+    stage(i, D3DTSS_COLORARG1, a);
+    stage(i, D3DTSS_COLORARG2, b);
+    stage(i, D3DTSS_COLOROP, op);
+  };
+  auto alpha = [&stage](DWORD i, DWORD op, DWORD a, DWORD b = D3DTA_TEXTURE) {
+    stage(i, D3DTSS_ALPHAARG1, a);
+    stage(i, D3DTSS_ALPHAARG2, b);
+    stage(i, D3DTSS_ALPHAOP, op);
+  };
+  switch (draw.water) {
+  case WaterRole::Murk:
+    // Raster RGB * C1. Invert the mask only on the alpha path, then
+    // saturate before applying K3.a. The pond weights both terms by a.
+    color(0, D3DTOP_MODULATE, D3DTA_DIFFUSE, D3DTA_TFACTOR);
+    alpha(0, D3DTOP_MODULATE, D3DTA_DIFFUSE, D3DTA_TEXTURE | D3DTA_COMPLEMENT);
+    color(1, D3DTOP_SELECTARG1, D3DTA_CURRENT);
+    if (draw.waterVariant == WaterVariant::VertexMurk) {
+      stage(1, D3DTSS_ALPHAARG0, D3DTA_CURRENT);
+      alpha(1, D3DTOP_MULTIPLYADD, D3DTA_DIFFUSE, D3DTA_TFACTOR);
+    } else {
+      alpha(1, D3DTOP_ADD, D3DTA_CURRENT, D3DTA_TFACTOR);
+    }
+    stage(2, D3DTSS_CONSTANT, DWORD(draw.waterOpacity) << 24);
+    color(2, D3DTOP_SELECTARG1, D3DTA_CURRENT);
+    alpha(2, D3DTOP_MODULATE, D3DTA_CURRENT, D3DTA_CONSTANT);
+    break;
+  case WaterRole::Shimmer:
+    if (!image) {
+      color(0, D3DTOP_ADD, D3DTA_TFACTOR, D3DTA_DIFFUSE | D3DTA_ALPHAREPLICATE | D3DTA_COMPLEMENT);
+      alpha(0, D3DTOP_SELECTARG1, D3DTA_DIFFUSE);
+      break;
+    }
+    // A soft R8 comparison, centred at T1 = (T0 * raster + 7/8) / 2.
+    // Stage 1 computes (2*T1 + 1 - T0*raster)/3 using a 2/3 weight.
+    // Stage 2 expands the difference about that threshold. Keep the
+    // final multiplier bounded by K1 and white even at black vertices.
+    color(0, D3DTOP_MODULATE, D3DTA_DIFFUSE, D3DTA_TEXTURE);
+    stage(0, D3DTSS_CONSTANT, DWORD(draw.waterOpacity) << 24);
+    alpha(0, D3DTOP_MODULATE, D3DTA_DIFFUSE, D3DTA_CONSTANT);
+    stage(1, D3DTSS_CONSTANT, 0xffaaaaaa);
+    stage(1, D3DTSS_COLORARG0, D3DTA_CONSTANT);
+    color(1, D3DTOP_LERP, D3DTA_TEXTURE, D3DTA_CURRENT | D3DTA_COMPLEMENT);
+    stage(2, D3DTSS_CONSTANT, 0xff202020);
+    color(2, D3DTOP_ADDSIGNED2X, D3DTA_CURRENT, D3DTA_CONSTANT);
+    stage(3, D3DTSS_CONSTANT, 0xffffffff);
+    stage(3, D3DTSS_COLORARG0, D3DTA_CURRENT);
+    color(3, D3DTOP_LERP, D3DTA_CONSTANT, D3DTA_TFACTOR);
+    for (DWORD i = 1; i <= 3; ++i) alpha(i, D3DTOP_SELECTARG1, D3DTA_CURRENT, D3DTA_CURRENT);
+    break;
+  case WaterRole::Additive: {
+    const bool scaled = draw.waterVariant == WaterVariant::ScaledRaster;
+    const bool rasterAlpha = draw.waterVariant == WaterVariant::RasterAlpha;
+    color(0, scaled ? D3DTOP_MODULATE2X : D3DTOP_SELECTARG1,
+          rasterAlpha ? D3DTA_DIFFUSE | D3DTA_ALPHAREPLICATE : D3DTA_DIFFUSE, D3DTA_TEXTURE);
+    color(1, scaled ? D3DTOP_MODULATE4X : D3DTOP_MODULATE, D3DTA_CURRENT, D3DTA_TFACTOR);
+    alpha(0, D3DTOP_MODULATE, D3DTA_DIFFUSE);
+    alpha(1, D3DTOP_MODULATE, D3DTA_CURRENT);
+    // GX wraps p + bias in byte space, where p = vertex alpha * T0 * T1.
+    // Save the positive remainder in TEMP. Fade the high side across
+    // 1/16 rather than clamping the sum to an opaque sheet. On devices
+    // without TEMP retain the product alone.
+    if (s_waterWrap) {
+      for (DWORD i = 2; i <= 5; ++i) color(i, D3DTOP_SELECTARG1, D3DTA_CURRENT);
+      stage(2, D3DTSS_CONSTANT, DWORD(256 - draw.waterOpacity) << 24);
+      stage(2, D3DTSS_RESULTARG, D3DTA_TEMP);
+      alpha(2, D3DTOP_SUBTRACT, D3DTA_CURRENT, D3DTA_CONSTANT);
+      for (DWORD i = 3; i <= 4; ++i) {
+        stage(i, D3DTSS_CONSTANT, 0xffffffff);
+        alpha(i, D3DTOP_MODULATE4X, i == 3 ? D3DTA_TEMP : D3DTA_CURRENT, D3DTA_CONSTANT);
+      }
+      stage(5, D3DTSS_CONSTANT, DWORD((255 + draw.waterOpacity) / 2) << 24);
+      stage(5, D3DTSS_ALPHAARG0, D3DTA_TEMP);
+      alpha(5, D3DTOP_MULTIPLYADD, D3DTA_CURRENT | D3DTA_COMPLEMENT, D3DTA_CONSTANT);
+    }
+    break;
+  }
+  default: ok = false;
+  }
+  if (!ok) clear_water(draw);
+  return ok;
+}
+
+bool bind_surface(const WaterSurface& surface, IDirect3DTexture9* image, D3DMATERIAL9& previous) {
+  auto* d = s_device.Get();
+  const auto& draw = *surface.draw;
+  if (!image || !s_setWater || FAILED(d->GetMaterial(&previous))) return false;
+  // Retain the original texture in slot zero for Remix replacement lookup.
+  // Murk-only surfaces have no directional ripple input and stay smooth.
+  IDirect3DTexture9* normal = nullptr;
+  auto stage = draw.base;
+  if (draw.water == WaterRole::Shimmer && s_rippleSettings.strength > 0) {
+    auto& cached = s_textures.at(draw.base.texture.get());
+    if (!cached.ripple || cached.rippleSettings != s_rippleSettings) {
+      const auto map = water_normal(*draw.base.texture, 0.35f * (s_rippleSettings.strength / 100.f),
+                                    s_rippleSettings.smoothing / 100.f);
+      cached.ripple.Attach(upload_rgba(map.rgba, map.width, map.height));
+      cached.rippleSettings = s_rippleSettings;
+    }
+    normal = cached.ripple.Get();
+    stage.uvTransform = ripple_transform(stage.uvTransform, s_rippleScale);
+  }
+  const DWORD palette = surface.murk ? surface.murk->waterColor : 0x00abdce4;
+  const DWORD opacity = surface.murk ? surface.murk->waterOpacity : 128;
+  if (!check(s_setWater(d, palette, opacity), "DusklightWaterV1")) return false;
+  d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+  d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+  d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+  set_sampler(0, stage);
+  d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+  d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+  d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+  d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+  if (normal) {
+    d->SetTexture(1, normal);
+    d->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, FALSE);
+    set_sampler(1, stage);
+    d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 0);
+    d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    d->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+    d->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TEXTURE);
+    d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    d->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+  }
+  return true;
+}
+
+bool set_material(const Draw& draw, const WaterSurface* surface, D3DMATERIAL9& previous, bool& bound) noexcept {
   auto* d = s_device.Get();
   d->SetRenderState(D3DRS_CULLMODE, draw.cull == GX_CULL_FRONT  ? D3DCULL_CW
                                     : draw.cull == GX_CULL_BACK ? D3DCULL_CCW
@@ -414,6 +589,10 @@ bool set_material(const Draw& draw) noexcept {
     return false;
   }
   d->SetTexture(0, image);
+  if (surface && (draw.water == WaterRole::Shimmer || draw.water == WaterRole::Murk) &&
+      (bound = bind_surface(*surface, image, previous))) return true;
+  // Fall back to the base sample if the secondary image is unavailable.
+  if (draw.water != WaterRole::None && set_water(draw, image)) return true;
   if (image && draw.secondary && draw.secondary->cloud) {
     if (auto* second = texture_for(draw.secondary->stage.texture)) {
       set_clouds(draw, second);
@@ -537,6 +716,13 @@ bool indexed_blending() noexcept { return s_indexedBlend; }
 IDirect3DDevice9Ex* device() noexcept { return s_device.Get(); }
 void set_vsync(bool vsync) noexcept { s_vsync = vsync; }
 void set_view(const Matrix& view) noexcept { s_view = view; }
+
+bool has_water_materials() noexcept { return active() && s_setWater; }
+
+void set_water_ripples(int strength, int size, int smoothing) noexcept {
+  s_rippleSettings = {std::clamp(strength, 0, 300), std::clamp(smoothing, 0, 100)};
+  s_rippleScale = 100.f / std::clamp(size, 25, 400);
+}
 void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept {
   if (slot >= s_directionalLights.size()) {
     return;
@@ -645,7 +831,11 @@ void replay() noexcept {
   if (DirectX::XMMatrixIsNaN(inverseView) || DirectX::XMMatrixIsInfinite(inverseView)) {
     view = inverseView = identity;
   }
+  const auto surfaces = s_setWater ? water_surfaces(s_draws) : std::vector<WaterSurface>{};
+  auto nextSurface = surfaces.begin();
   for (const auto& draw : s_draws) {
+    const auto* surface = nextSurface != surfaces.end() && nextSurface->draw == &draw ? &*nextSurface++ : nullptr;
+    if (surface && surface->skip) continue;
     const auto count = draw.vertex_count();
     if (draw.cull == GX_CULL_ALL || draw.indices.empty() || draw.indices.size() % 3 != 0 || !count ||
         (!draw.palette && count > 65536) || *std::max_element(draw.indices.begin(), draw.indices.end()) >= count) {
@@ -660,7 +850,9 @@ void replay() noexcept {
       if (!check(d->SetFVF(format), "SetFVF")) continue;
       currentFormat = format;
     }
-    if (!set_material(draw)) continue;
+    D3DMATERIAL9 previous;
+    bool bound = false;
+    if (!set_material(draw, surface, previous, bound)) continue;
     if (blending != bool(draw.palette)) set_blending(bool(draw.palette));
     transform(D3DTS_VIEW, draw.perspective ? view : identity);
     transform(D3DTS_PROJECTION, to_d3d(projection));
@@ -695,7 +887,13 @@ void replay() noexcept {
         submit(draw.vertices.data(), sizeof(Vertex), static_cast<UINT>(count), 0, indexCount);
       }
     }
-    if (draw.secondary) {
+    if (bound) {
+      check(d->SetMaterial(&previous), "Restore water material");
+      d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
+    }
+    if (draw.water != WaterRole::None) {
+      clear_water(draw);
+    } else if (draw.secondary) {
       const DWORD last = draw.secondary->shade || draw.secondary->cloud || has_modifier(draw) ? 2 : 1;
       for (DWORD index = 1; index <= last; ++index) {
         disable_stage(index);

@@ -8,6 +8,22 @@ extern "C" {
 #define GX_AURORA_SET_SKY 0x003B
 void aurora_d3d9_set_sky(int enabled);
 
+// Optional association between surface and companion draws in one frame.
+// The opaque instance token is never dereferenced or used as a replacement key.
+#define GX_AURORA_WATER_GROUP 0x003C
+enum AuroraWaterLayer {
+  AURORA_WATER_NONE,
+  AURORA_WATER_SURFACE,
+  AURORA_WATER_MURK,
+  AURORA_WATER_GLINT,
+  AURORA_WATER_WAVES
+};
+void aurora_d3d9_water_group(const void* instance, enum AuroraWaterLayer layer);
+
+// Window thread. Percentages relative to the original ripple conversion (100, 100, 0).
+int aurora_d3d9_has_water_materials(void);
+void aurora_d3d9_set_water_ripples(int strength, int size, int smoothing);
+
 // One frame of legacy directional light metadata for D3D9 translation.
 // Unit world-space direction of travel, RGB before the runtime intensity scale.
 // Slots 0 and 1 are independent. Omit a slot to clear it next replay.

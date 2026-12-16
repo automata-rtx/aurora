@@ -1,5 +1,7 @@
 #include "gx/d3d9_decode.hpp"
 #include "gx/gx.hpp"
+#include "d3d9/water.hpp"
+#include "d3d9/water_normal.hpp"
 
 #include <gtest/gtest.h>
 #include <cstring>
@@ -344,6 +346,30 @@ TEST_F(D3D9Decode, PerVertexTexgenReadsIndependentNbtIndices) {
   EXPECT_EQ(draw.vertices[1].v, -1.f);
   --state.arrays[GX_VA_NRM].size;
   EXPECT_FALSE(decode(bytes));
+}
+
+TEST_F(D3D9Decode, UnblendedOrthoTrimWritesZeroWithoutVertexColors) {
+  state.projType = GX_ORTHOGRAPHIC;
+  state.blendMode = GX_BM_NONE;
+  state.numTevStages = 1;
+  auto& stage = state.tevStages[0];
+  stage.colorPass = {GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO};
+  stage.alphaPass = {GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO};
+  const std::vector<u8> quad{0, 0, 8, 0, 8, 2, 0, 2};
+  ASSERT_TRUE(decode(quad, 4, GX_QUADS));
+  EXPECT_EQ(map, GX_TEXMAP_NULL);
+  EXPECT_FALSE(draw.tint);
+  for (const auto& vertex : draw.vertices) EXPECT_EQ(vertex.color, 0u);
+
+  // A biased fill or a register-driven overlay must not match the trim.
+  stage.colorOp.bias = GX_TB_ADDHALF;
+  ASSERT_TRUE(decode(quad, 4, GX_QUADS));
+  EXPECT_NE(draw.vertices.front().color, 0u);
+  stage.colorOp.bias = GX_TB_ZERO;
+  stage.colorPass.d = GX_CC_C0;
+  state.colorRegs[GX_TEVREG0] = {1, 0, 0, 1};
+  ASSERT_TRUE(decode(quad, 4, GX_QUADS));
+  EXPECT_EQ(draw.vertices.front().color & 0xffffff, 0xff0000u);
 }
 
 TEST_F(D3D9Decode, FlatRegisterAndMixedRasterSources) {
@@ -721,6 +747,146 @@ TEST_F(D3D9Decode, DestinationMultiplyUsesCompareFloorOnlyForMatchingMaterial) {
   EXPECT_FALSE(draw.tint);
 }
 
+TEST_F(D3D9Decode, WaterMurkPreservesPaletteCoverageAndVariant) {
+  set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
+  const std::vector<u8> triangle{0, 0, 8, 9, 10, 11, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 255};
+  state.depthUpdate = false;
+  state.blendMode = GX_BM_BLEND;
+  state.blendFacDst = GX_BL_INVSRCALPHA;
+  state.numTevStages = 2;
+  state.loadedTextures[0].mFormat = GX_TF_I4;
+  state.colorRegs[GX_TEVREG1] = {125.f / 255, 137.f / 255, 112.f / 255, 160.f / 255};
+  state.kcolors[3] = {0, 0, 0, 180.f / 255};
+  auto& first = state.tevStages[0];
+  first.texMapId = GX_TEXMAP0;
+  first.texCoordId = GX_TEXCOORD0;
+  first.channelId = GX_COLOR0A0;
+  first.colorPass = {GX_CC_ZERO, GX_CC_RASC, GX_CC_C1, GX_CC_ZERO};
+  first.alphaPass = {GX_CA_RASA, GX_CA_ZERO, GX_CA_TEXA, GX_CA_A1};
+  auto& second = state.tevStages[1];
+  second.kcSel = GX_TEV_KCSEL_K0;
+  second.kaSel = GX_TEV_KASEL_K3_A;
+  second.colorPass = {GX_CC_KONST, GX_CC_ONE, GX_CC_CPREV, GX_CC_C0};
+  second.alphaPass = {GX_CA_ZERO, GX_CA_KONST, GX_CA_APREV, GX_CA_ZERO};
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(draw.water, d3d9::WaterRole::Murk);
+  EXPECT_EQ(draw.waterVariant, d3d9::WaterVariant::Default);
+  EXPECT_EQ(draw.waterColor, 0xa07d8970u);
+  EXPECT_EQ(draw.waterOpacity, 180u);
+  EXPECT_EQ(draw.vertices[0].color, 0x0b08090au);
+
+  state.numTevStages = 3;
+  auto& last = state.tevStages[2];
+  last.colorPass.d = GX_CC_CPREV;
+  last.kaSel = second.kaSel;
+  last.alphaPass = second.alphaPass;
+  first.alphaPass = {GX_CA_ZERO, GX_CA_RASA, GX_CA_A1, GX_CA_ZERO};
+  second.texMapId = GX_TEXMAP0;
+  second.texCoordId = GX_TEXCOORD0;
+  second.alphaPass = {GX_CA_RASA, GX_CA_ZERO, GX_CA_TEXA, GX_CA_APREV};
+  state.kcolors[3] = {0, 0, 0, 0};
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(draw.water, d3d9::WaterRole::Murk);
+  EXPECT_EQ(draw.waterVariant, d3d9::WaterVariant::VertexMurk);
+  EXPECT_EQ(draw.waterOpacity, 0u);
+  EXPECT_EQ(draw.vertices[0].color, 0x0b08090au);
+  second.alphaOp.clamp = false;
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(draw.water, d3d9::WaterRole::None);
+  second.alphaOp.clamp = true;
+  state.kcolors[0] = {1, 0, 0, 1};
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(draw.water, d3d9::WaterRole::None);
+}
+
+TEST_F(D3D9Decode, WaterMasksKeepScrollsSeparateAndRolesDistinct) {
+  set(GX_VA_TEX0, GX_DIRECT, GX_TEX_ST, GX_U8, 2);
+  const std::vector<u8> triangle{0, 0, 2, 4, 1, 0, 4, 0, 0, 1, 0, 0};
+  state.depthUpdate = false;
+  state.blendMode = GX_BM_BLEND;
+  state.blendFacSrc = GX_BL_DSTCLR;
+  state.blendFacDst = GX_BL_ZERO;
+  state.numTevStages = 2;
+  state.loadedTextures[0].mFormat = state.loadedTextures[1].mFormat = GX_TF_I4;
+  state.tcgs[1] = {GX_TG_MTX2x4, GX_TG_TEX0, GX_TEXMTX1};
+  state.texMtxs[1] = {{1, 0, 0, 3}, {0, 1, 0, -1}, {0, 0, 1, 0}};
+  auto& first = state.tevStages[0];
+  first.texMapId = GX_TEXMAP0;
+  first.texCoordId = GX_TEXCOORD0;
+  first.channelId = GX_COLOR0A0;
+  first.kcSel = GX_TEV_KCSEL_7_8;
+  first.kaSel = GX_TEV_KASEL_K3_A;
+  first.colorOp.scale = GX_CS_DIVIDE_2;
+  first.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_KONST};
+  first.alphaPass = {GX_CA_ZERO, GX_CA_KONST, GX_CA_RASA, GX_CA_ZERO};
+  auto& second = state.tevStages[1];
+  second.texMapId = GX_TEXMAP1;
+  second.texCoordId = GX_TEXCOORD1;
+  second.colorPass = {GX_CC_TEXC, GX_CC_CPREV, GX_CC_ONE, GX_CC_KONST};
+  second.alphaPass.d = GX_CA_APREV;
+  second.colorOp.op = GX_TEV_COMP_R8_GT;
+  second.kcSel = GX_TEV_KCSEL_K1;
+  state.kcolors[1] = {200.f / 255, 200.f / 255, 210.f / 255, 1};
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(draw.water, d3d9::WaterRole::Shimmer);
+  EXPECT_EQ(draw.waterColor, 0xffc8c8d2u);
+  ASSERT_TRUE(draw.secondary);
+  EXPECT_EQ(draw.secondary->map, GX_TEXMAP1);
+  EXPECT_EQ(draw.secondary->stage.uvTransform[2], 3.f);
+  EXPECT_EQ(draw.secondary->vertices[0].u, 0.5f);
+  EXPECT_EQ(draw.secondary->vertices[0].base.u, 0.5f);
+
+  state.blendFacSrc = GX_BL_SRCALPHA;
+  state.blendFacDst = GX_BL_ONE;
+  first.colorOp.scale = GX_CS_SCALE_1;
+  first.colorPass = {GX_CC_ZERO, GX_CC_RASA, GX_CC_ONE, GX_CC_ZERO};
+  first.alphaPass = {GX_CA_ZERO, GX_CA_RASA, GX_CA_TEXA, GX_CA_ZERO};
+  second.colorOp.op = GX_TEV_ADD;
+  second.colorPass = {GX_CC_ZERO, GX_CC_C1, GX_CC_CPREV, GX_CC_C0};
+  second.alphaPass = {GX_CA_ZERO, GX_CA_APREV, GX_CA_TEXA, GX_CA_KONST};
+  second.kaSel = GX_TEV_KASEL_7_8;
+  second.alphaOp.clamp = false;
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(draw.water, d3d9::WaterRole::Additive);
+  EXPECT_EQ(draw.waterVariant, d3d9::WaterVariant::RasterAlpha);
+  EXPECT_EQ(draw.waterOpacity, 223u);
+  first.colorPass.b = GX_CC_RASC;
+  second.kaSel = GX_TEV_KASEL_6_8;
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(draw.waterVariant, d3d9::WaterVariant::Default);
+  EXPECT_EQ(draw.waterOpacity, 191u);
+  first.colorPass.c = GX_CC_TEXC;
+  first.colorOp.scale = GX_CS_SCALE_2;
+  second.colorPass.d = GX_CC_ZERO;
+  second.colorOp.scale = GX_CS_SCALE_4;
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(draw.waterVariant, d3d9::WaterVariant::ScaledRaster);
+  second.alphaOp.clamp = true;
+  ASSERT_TRUE(decode(triangle));
+  EXPECT_EQ(draw.water, d3d9::WaterRole::None);
+  EXPECT_FALSE(draw.secondary);
+}
+
+TEST_F(D3D9Decode, RiverMultiplyRequiresK1AndNoTexture) {
+  state.depthUpdate = false;
+  state.blendMode = GX_BM_BLEND;
+  state.blendFacSrc = GX_BL_ZERO;
+  state.blendFacDst = GX_BL_SRCCLR;
+  state.numTevStages = 1;
+  auto& first = state.tevStages[0];
+  first.channelId = GX_COLOR0A0;
+  first.kcSel = GX_TEV_KCSEL_K1;
+  first.colorPass = {GX_CC_ONE, GX_CC_ZERO, GX_CC_RASA, GX_CC_KONST};
+  first.alphaPass.a = GX_CA_RASA;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_EQ(draw.water, d3d9::WaterRole::Shimmer);
+  EXPECT_EQ(map, GX_TEXMAP_NULL);
+  EXPECT_FALSE(draw.secondary);
+  first.kcSel = GX_TEV_KCSEL_K0;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_EQ(draw.water, d3d9::WaterRole::None);
+}
+
 TEST_F(D3D9Decode, ForwardDepthClipAndCombinedAlpha) {
   state.proj.m2 = {0, 0, 0.125f, -3};
   state.proj.m3 = {0, 0, -1, 0};
@@ -745,6 +911,93 @@ TEST_F(D3D9Decode, ForwardDepthClipAndCombinedAlpha) {
   ASSERT_TRUE(decode({0, 0, 1, 0, 1, 1}));
   EXPECT_EQ(draw.alphaFunc, GX_NEQUAL);
   EXPECT_EQ(draw.alphaRef, 33u);
+}
+
+TEST(Water, SelectOwnerWithinInstanceOnly) {
+  using namespace d3d9;
+  std::array<Draw, 9> draws;
+  auto texture = std::make_shared<Texture>();
+  auto setup = [&](int i, uint64_t group, AuroraWaterLayer layer, WaterRole role) {
+    auto& d = draws[i];
+    d.perspective = true;
+    d.colorWrite = true;
+    d.vertices.resize(3);
+    d.indices = {0, 1, 2};
+    d.base.texture = texture;
+    d.waterGroup = group;
+    d.waterLayer = layer;
+    d.water = role;
+  };
+  setup(0, 1, AURORA_WATER_MURK, WaterRole::Murk);
+  setup(1, 2, AURORA_WATER_SURFACE, WaterRole::Shimmer);
+  draws[1].base.texture.reset(); // river
+  setup(2, 2, AURORA_WATER_MURK, WaterRole::Murk);
+  setup(3, 1, AURORA_WATER_SURFACE, WaterRole::Shimmer);
+  setup(4, 1, AURORA_WATER_GLINT, WaterRole::Additive);
+  setup(5, 1, AURORA_WATER_GLINT, WaterRole::Additive);
+  draws[5].waterVariant = WaterVariant::ScaledRaster; // partial overlap
+  setup(6, 3, AURORA_WATER_GLINT, WaterRole::Additive); // no owner
+  setup(7, 1, AURORA_WATER_WAVES, WaterRole::None);
+  draws[7].blendMode = GX_BM_BLEND;
+  draws[7].srcBlend = GX_BL_SRCALPHA;
+  draws[7].dstBlend = GX_BL_ONE;
+  setup(8, 1, AURORA_WATER_NONE, WaterRole::None); // shoreline
+  const auto plan = water_surfaces(draws);
+  ASSERT_EQ(plan.size(), 7u);
+  EXPECT_TRUE(plan[0].skip);
+  EXPECT_TRUE(plan[1].skip);
+  EXPECT_FALSE(plan[2].skip);
+  EXPECT_EQ(plan[2].murk, &draws[2]);
+  EXPECT_FALSE(plan[3].skip);
+  EXPECT_EQ(plan[3].murk, &draws[0]);
+  EXPECT_TRUE(plan[4].skip);
+  EXPECT_EQ(plan[5].draw, &draws[6]);
+  EXPECT_FALSE(plan[5].skip);
+  EXPECT_TRUE(plan[6].skip);
+}
+
+TEST(Water, RippleSizeKeepsScrollAndProjection) {
+  using namespace d3d9;
+  const Matrix input{2, 4, 0.25f, 0, -6, 8, -0.5f, 0, 1, 2, 3, 0, 0, 0, 0, 1};
+  const Matrix expected{1, 2, 0.25f, 0, -3, 4, -0.5f, 0, 1, 2, 3, 0, 0, 0, 0, 1};
+  EXPECT_EQ(ripple_transform(input, 1.f), input);
+  EXPECT_EQ(ripple_transform(input, 0.5f), expected);
+}
+
+TEST(Water, RippleTuningFiltersAcrossSeamsAndPreservesSource) {
+  using namespace d3d9;
+  Texture height{8, 1, std::vector<uint8_t>(32, 0)};
+  height.rgba[28] = 255;
+  const auto original = height.rgba;
+  const auto base = water_normal(height);
+  const auto flat = water_normal(height, 0.f);
+  const auto strong = water_normal(height, 0.7f);
+  const auto smooth = water_normal(height, 0.35f, 1.f);
+  EXPECT_EQ(base.rgba, water_normal(height, 0.35f, 0.f).rgba);
+  EXPECT_EQ(flat.rgba[0], 128);
+  EXPECT_GT(strong.rgba[0], base.rgba[0]);
+  EXPECT_LT(smooth.rgba[0], base.rgba[0]);
+  EXPECT_GT(smooth.rgba[4], base.rgba[4]); // the wrapped impulse spreads to x = 1
+  EXPECT_EQ(height.rgba, original);
+  EXPECT_TRUE(water_normal(height, 0.35f, -0.1f).rgba.empty());
+  EXPECT_TRUE(water_normal(height, 0.35f, 1.1f).rgba.empty());
+}
+
+TEST(Water, NormalWrapAndInvalidInput) {
+  using namespace d3d9;
+  Texture height{3, 1, std::vector<uint8_t>(12, 0)};
+  height.rgba[8] = 255;
+  const auto n = water_normal(height);
+  ASSERT_EQ(n.rgba.size(), 12u);
+  EXPECT_GT(n.rgba[0], 128); // left neighbour wraps to the last texel
+  EXPECT_EQ(n.rgba[0], n.rgba[1]);
+  EXPECT_LT(n.rgba[4], 128);
+  EXPECT_EQ(n.rgba[8], 128);
+  EXPECT_EQ(n.rgba[9], 128);
+  EXPECT_EQ(n.rgba[11], 255);
+  height.rgba.pop_back();
+  EXPECT_TRUE(water_normal(height).rgba.empty());
+  EXPECT_TRUE(water_normal({}).rgba.empty());
 }
 
 } // namespace

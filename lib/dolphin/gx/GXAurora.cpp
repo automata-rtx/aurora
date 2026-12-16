@@ -92,6 +92,12 @@ void aurora_d3d9_set_sky(int enabled) {
   GX_WRITE_U8(enabled != 0);
 }
 
+void aurora_d3d9_water_group(const void* instance, AuroraWaterLayer layer) {
+  GX_WRITE_AURORA(GX_AURORA_WATER_GROUP);
+  GX_WRITE_U64(reinterpret_cast<u64>(instance));
+  GX_WRITE_U8(layer);
+}
+
 void GXCreateFrameBuffer(u32 width, u32 height) {
   GX_WRITE_AURORA(GX_AURORA_BEGIN_OFFSCREEN);
   GX_WRITE_U32(width);

@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#include <aurora/d3d9.h>
 
 struct SDL_Window;
 struct IDirect3DDevice9Ex;
@@ -74,6 +75,8 @@ struct SecondaryTexture {
   std::vector<DualUVVertex> vertices;
 };
 enum class TintInput : uint8_t { Texture, RasterAlpha, RasterColor, Constant };
+enum class WaterRole : uint8_t { None, Murk, Shimmer, Additive };
+enum class WaterVariant : uint8_t { Default, VertexMurk, RasterAlpha, ScaledRaster };
 struct TextureTint {
   uint32_t low{}, high{}; // RGB at black and white texels
   uint8_t diffuseScale{}; // 0 skips the subsequent raster colour multiply
@@ -93,6 +96,12 @@ struct Draw {
   Matrix modelView{Identity}, projection{Identity}; // projection already converted to forward [0,1] Z
   bool perspective{};
   bool sky{}, rasterAlphaOnly{};
+  WaterRole water{};
+  uint64_t waterGroup{};
+  AuroraWaterLayer waterLayer{};
+  WaterVariant waterVariant{};
+  uint8_t waterOpacity{}; // K3.a for murk and textured shimmer, alpha bias for additive
+  uint32_t waterColor{}; // ARGB C1 for murk and additive, K1 for shimmer
   TextureStage base;
   float x{}, y{}, width{}, height{}, minZ{}, maxZ{1.f};
   int32_t scissorX{}, scissorY{};
@@ -111,6 +120,8 @@ void shutdown() noexcept;
 void set_vsync(bool vsync) noexcept;
 bool begin_frame(uint32_t width, uint32_t height) noexcept;
 void set_view(const Matrix& view) noexcept; // main thread, before replay
+bool has_water_materials() noexcept;
+void set_water_ripples(int strength, int size, int smoothing) noexcept;
 void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept;
 void enqueue(Draw&& draw) noexcept; // FIFO consumer
 void replay() noexcept; // after FIFO drain

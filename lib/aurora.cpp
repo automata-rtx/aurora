@@ -522,6 +522,20 @@ void aurora::d3d9::frame_size(uint32_t& width, uint32_t& height) noexcept {
 #endif
 
 // C API bindings
+int aurora_d3d9_has_water_materials() {
+#ifdef AURORA_D3D9
+  return aurora::d3d9::has_water_materials();
+#else
+  return 0;
+#endif
+}
+
+void aurora_d3d9_set_water_ripples(int strength, int size, int smoothing) {
+#ifdef AURORA_D3D9
+  aurora::d3d9::set_water_ripples(strength, size, smoothing);
+#endif
+}
+
 #ifdef AURORA_D3D9
 void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) {
   if (aurora::d3d9::active()) {
