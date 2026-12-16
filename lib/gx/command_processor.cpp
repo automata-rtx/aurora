@@ -495,6 +495,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
 #if defined(AURORA_D3D9)
 static u64 waterGroup{};
 static AuroraWaterLayer waterLayer{};
+static bool terrainCandidate{};
 static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<const u8> vertices,
                         std::span<const u8> indices = {}) noexcept {
   if (d3d9::offscreen() || vtxCount == 0 || g_gxState.cullMode == GX_CULL_ALL) {
@@ -523,6 +524,7 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
   }
   draw.waterGroup = waterGroup;
   draw.waterLayer = waterLayer;
+  draw.terrainOverlay = terrainCandidate && is_terrain_overlay(draw, g_gxState);
   d3d9::enqueue(std::move(draw));
 }
 #endif
@@ -748,6 +750,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
 #if defined(AURORA_D3D9)
     if (d3d9::active()) d3d9::set_sky(enabled);
+#endif
+  } else if (subCmd == GX_AURORA_TERRAIN_OVERLAY) {
+    [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
+#if defined(AURORA_D3D9)
+    terrainCandidate = enabled;
 #endif
   } else if (subCmd == GX_AURORA_WATER_GROUP) {
     [[maybe_unused]] const auto group = reader.read<u64>();

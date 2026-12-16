@@ -27,7 +27,18 @@ inline Matrix ripple_transform(Matrix matrix, float scale) {
   Texture normal{source.width, source.height, {}};
   normal.rgba.resize(source.rgba.size());
   auto* out = normal.rgba.data();
-  const auto height = [&](size_t x, size_t y) { return float(source.rgba[4 * (y * w + x)]); };
+  // The dark strokes on MA09 masks form crests. Mix a finer copy into the
+  // height field before filtering, so the same smoothing applies at both scales.
+  const auto crest = [&](size_t x, size_t y) { return 255.f - source.rgba[4 * (y * w + x)]; };
+  const auto height = [&](size_t x, size_t y) {
+    if (w < 8 || h < 8) return crest(x, y);
+    // Integer UV coefficients keep both seams periodic. On square masks the
+    // second pattern is rotated ~27 degrees and repeats sqrt(5) times as fast.
+    const size_t u = (2 * x + (w == h ? y : 0) + w / 3) % w;
+    const size_t v = (2 * y + (w == h ? h - x : 0) + h / 5) % h;
+    // Leave headroom for the second independently moving sample in Remix.
+    return 0.56f * crest(x, y) + 0.22f * crest(u, v);
+  };
   // Blend towards a periodic separable [1 4 6 4 1] kernel before taking
   // derivatives. Never filter the packed normal or mutate the source image.
   std::vector<float> filtered;

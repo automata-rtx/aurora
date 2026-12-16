@@ -66,6 +66,12 @@ HMODULE s_module{};
 FARPROC s_initializeRemix{};
 using SetWater = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD);
 SetWater s_setWater{};
+using SetWaterV2 = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD, DWORD);
+SetWaterV2 s_setWaterV2{};
+DWORD s_waterDensity = 25;
+bool s_proceduralWater{};
+using SetStaticDecal = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DMATERIAL9*);
+SetStaticDecal s_setStaticDecal{};
 #ifdef AURORA_REMIX_SDK
 remixapi_Interface s_remix{}; // Published only after successful device registration.
 #endif
@@ -127,6 +133,8 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
     }
     s_initializeRemix = GetProcAddress(s_module, "remixapi_InitializeLibrary");
     s_setWater = reinterpret_cast<SetWater>(GetProcAddress(s_module, "DusklightWaterV1"));
+    s_setWaterV2 = reinterpret_cast<SetWaterV2>(GetProcAddress(s_module, "DusklightWaterV2"));
+    s_setStaticDecal = reinterpret_cast<SetStaticDecal>(GetProcAddress(s_module, "DusklightStaticDecalV1"));
   }
   char path[32768]{};
   GetModuleFileNameA(s_module, path, sizeof(path));
@@ -521,12 +529,14 @@ bool set_water(const Draw& draw, IDirect3DTexture9* image) noexcept {
 bool bind_surface(const WaterSurface& surface, IDirect3DTexture9* image, D3DMATERIAL9& previous) {
   auto* d = s_device.Get();
   const auto& draw = *surface.draw;
-  if (!image || !s_setWater || FAILED(d->GetMaterial(&previous))) return false;
+  if (!image || (!s_setWaterV2 && !s_setWater) || FAILED(d->GetMaterial(&previous))) return false;
   // Retain the original texture in slot zero for Remix replacement lookup.
   // Murk-only surfaces have no directional ripple input and stay smooth.
   IDirect3DTexture9* normal = nullptr;
   auto stage = draw.base;
-  if (draw.water == WaterRole::Shimmer && s_rippleSettings.strength > 0) {
+  // A flat slot 1 still identifies a ripple-capable surface when switching
+  // from zero converted strength to the procedural simulation.
+  if (draw.water == WaterRole::Shimmer && (s_rippleSettings.strength > 0 || s_proceduralWater)) {
     auto& cached = s_textures.at(draw.base.texture.get());
     if (!cached.ripple || cached.rippleSettings != s_rippleSettings) {
       const auto map = water_normal(*draw.base.texture, 0.35f * (s_rippleSettings.strength / 100.f),
@@ -539,7 +549,9 @@ bool bind_surface(const WaterSurface& surface, IDirect3DTexture9* image, D3DMATE
   }
   const DWORD palette = surface.murk ? surface.murk->waterColor : 0x00abdce4;
   const DWORD opacity = surface.murk ? surface.murk->waterOpacity : 128;
-  if (!check(s_setWater(d, palette, opacity), "DusklightWaterV1")) return false;
+  if (s_setWaterV2) {
+    if (!check(s_setWaterV2(d, palette, opacity, s_waterDensity), "DusklightWaterV2")) return false;
+  } else if (!check(s_setWater(d, palette, opacity), "DusklightWaterV1")) return false;
   d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
   d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
   d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
@@ -717,7 +729,31 @@ IDirect3DDevice9Ex* device() noexcept { return s_device.Get(); }
 void set_vsync(bool vsync) noexcept { s_vsync = vsync; }
 void set_view(const Matrix& view) noexcept { s_view = view; }
 
-bool has_water_materials() noexcept { return active() && s_setWater; }
+bool has_water_materials() noexcept { return active() && (s_setWaterV2 || s_setWater); }
+bool has_water_density() noexcept { return active() && s_setWaterV2; }
+void set_water_density(int percent) noexcept { s_waterDensity = std::clamp(percent, 0, 300); }
+
+bool has_procedural_water() noexcept {
+#ifdef AURORA_REMIX_SDK
+  return active() && s_setWaterV2 && s_remix.SetConfigVariable;
+#else
+  return false;
+#endif
+}
+
+void set_procedural_water(bool enabled) noexcept {
+#ifdef AURORA_REMIX_SDK
+  if (!has_procedural_water()) return;
+  // The SDK queues the change for the render thread. Detail replaces the
+  // converted normals on horizontal water while the simulation is active.
+  if ((enabled && s_remix.SetConfigVariable("rtx.waterSim.detail", "True") != REMIXAPI_ERROR_CODE_SUCCESS) ||
+      s_remix.SetConfigVariable("rtx.waterSim.enable", enabled ? "True" : "False") != REMIXAPI_ERROR_CODE_SUCCESS) {
+    Log.warn("Remix could not change the water simulation mode");
+    return;
+  }
+  s_proceduralWater = enabled;
+#endif
+}
 
 void set_water_ripples(int strength, int size, int smoothing) noexcept {
   s_rippleSettings = {std::clamp(strength, 0, 300), std::clamp(smoothing, 0, 100)};
@@ -831,7 +867,7 @@ void replay() noexcept {
   if (DirectX::XMMatrixIsNaN(inverseView) || DirectX::XMMatrixIsInfinite(inverseView)) {
     view = inverseView = identity;
   }
-  const auto surfaces = s_setWater ? water_surfaces(s_draws) : std::vector<WaterSurface>{};
+  const auto surfaces = has_water_materials() ? water_surfaces(s_draws) : std::vector<WaterSurface>{};
   auto nextSurface = surfaces.begin();
   for (const auto& draw : s_draws) {
     const auto* surface = nextSurface != surfaces.end() && nextSurface->draw == &draw ? &*nextSurface++ : nullptr;
@@ -853,6 +889,8 @@ void replay() noexcept {
     D3DMATERIAL9 previous;
     bool bound = false;
     if (!set_material(draw, surface, previous, bound)) continue;
+    const bool decal = draw.terrainOverlay && !bound && s_setStaticDecal &&
+                       check(s_setStaticDecal(d, &previous), "DusklightStaticDecalV1");
     if (blending != bool(draw.palette)) set_blending(bool(draw.palette));
     transform(D3DTS_VIEW, draw.perspective ? view : identity);
     transform(D3DTS_PROJECTION, to_d3d(projection));
@@ -887,8 +925,8 @@ void replay() noexcept {
         submit(draw.vertices.data(), sizeof(Vertex), static_cast<UINT>(count), 0, indexCount);
       }
     }
+    if (bound || decal) check(d->SetMaterial(&previous), "Restore draw material");
     if (bound) {
-      check(d->SetMaterial(&previous), "Restore water material");
       d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
     }
     if (draw.water != WaterRole::None) {
@@ -963,6 +1001,7 @@ void shutdown() noexcept {
   s_params = {};
   s_view = Identity;
   s_lightEnabled = {};
+  s_proceduralWater = false;
   s_sky = s_offscreen = s_inScene = s_reset = s_indexedBlend = false;
   s_errors = 0;
 }

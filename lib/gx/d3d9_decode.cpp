@@ -992,6 +992,26 @@ bool build_indices(std::vector<u16>& result, GXPrimitive prim, u16 count, Bytes 
 }
 } // namespace
 
+bool is_terrain_overlay(const d3d9::Draw& draw, const GXState& state) noexcept {
+  const auto& test = state.alphaCompare;
+  // MAT3 stores ALWAYS OR ALWAYS. J3DPEBlockXlu emits the equivalent AND.
+  if (!draw.perspective || draw.sky || draw.palette || draw.water != d3d9::WaterRole::None ||
+      draw.waterLayer != AURORA_WATER_NONE || !draw.base.texture || !draw.colorWrite ||
+      draw.cull != GX_CULL_BACK || !draw.depthTest || draw.depthFunc != GX_LEQUAL || draw.depthWrite ||
+      draw.blendMode != GX_BM_BLEND || draw.srcBlend != GX_BL_SRCALPHA || draw.dstBlend != GX_BL_INVSRCALPHA ||
+      draw.alphaFunc != GX_ALWAYS || test.comp0 != GX_ALWAYS || test.comp1 != GX_ALWAYS ||
+      (test.op != GX_AOP_OR && test.op != GX_AOP_AND) || draw.indices.empty()) {
+    return false;
+  }
+  // Use only referenced vertices from the validated GX index list. Some
+  // transitions vary only from 229 to 255, with no transparent endpoint.
+  const auto alpha = [&](u16 i) {
+    return (draw.secondary ? draw.secondary->vertices[i].base : draw.vertices[i]).color >> 24;
+  };
+  const auto first = alpha(draw.indices.front());
+  return std::any_of(draw.indices.begin(), draw.indices.end(), [&](u16 i) { return alpha(i) != first; });
+}
+
 bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, GXPrimitive prim, GXVtxFmt fmt,
                       u16 vertexCount, Bytes vertices, Bytes indices, bool indexedBlend, bool sky) noexcept {
   Layout layout;

@@ -95,7 +95,7 @@ struct Draw {
   std::vector<uint16_t> indices; // triangle list
   Matrix modelView{Identity}, projection{Identity}; // projection already converted to forward [0,1] Z
   bool perspective{};
-  bool sky{}, rasterAlphaOnly{};
+  bool sky{}, rasterAlphaOnly{}, terrainOverlay{};
   WaterRole water{};
   uint64_t waterGroup{};
   AuroraWaterLayer waterLayer{};
@@ -121,6 +121,10 @@ void set_vsync(bool vsync) noexcept;
 bool begin_frame(uint32_t width, uint32_t height) noexcept;
 void set_view(const Matrix& view) noexcept; // main thread, before replay
 bool has_water_materials() noexcept;
+bool has_water_density() noexcept;
+void set_water_density(int percent) noexcept;
+bool has_procedural_water() noexcept;
+void set_procedural_water(bool enabled) noexcept;
 void set_water_ripples(int strength, int size, int smoothing) noexcept;
 void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept;
 void enqueue(Draw&& draw) noexcept; // FIFO consumer

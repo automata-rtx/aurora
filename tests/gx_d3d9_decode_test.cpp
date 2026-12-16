@@ -747,6 +747,62 @@ TEST_F(D3D9Decode, DestinationMultiplyUsesCompareFloorOnlyForMatchingMaterial) {
   EXPECT_FALSE(draw.tint);
 }
 
+TEST_F(D3D9Decode, TerrainOverlayRequiresBlendedTexturedWorldGeometryAndReferencedAlpha) {
+  set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
+  state.projType = GX_PERSPECTIVE;
+  state.cullMode = GX_CULL_BACK;
+  state.depthCompare = true;
+  state.depthFunc = GX_LEQUAL;
+  state.depthUpdate = false;
+  state.colorUpdate = true;
+  state.blendMode = GX_BM_BLEND;
+  state.blendFacSrc = GX_BL_SRCALPHA;
+  state.blendFacDst = GX_BL_INVSRCALPHA;
+  state.alphaCompare = {GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0};
+  state.numTevStages = 1;
+  auto& stage = state.tevStages[0];
+  stage.texMapId = GX_TEXMAP0;
+  stage.texCoordId = GX_TEXCOORD0;
+  stage.channelId = GX_COLOR0A0;
+  stage.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO};
+  stage.alphaPass = {GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO};
+  // TuchiMichi in Field room 6 has just a 229–255 fade.
+  ASSERT_TRUE(decode({0, 0, 1, 2, 3, 229, 1, 0, 1, 2, 3, 255, 0, 1, 1, 2, 3, 255}));
+  ASSERT_EQ(map, GX_TEXMAP0);
+  EXPECT_FALSE(is_terrain_overlay(draw, state));
+  draw.base.texture = std::make_shared<d3d9::Texture>();
+  ASSERT_TRUE(is_terrain_overlay(draw, state));
+  state.alphaCompare.op = GX_AOP_AND;
+  EXPECT_TRUE(is_terrain_overlay(draw, state));
+  const auto reject = [&](auto& field, auto value) {
+    const auto saved = field;
+    field = value;
+    EXPECT_FALSE(is_terrain_overlay(draw, state));
+    field = saved;
+  };
+  reject(draw.perspective, false);
+  reject(draw.sky, true);
+  reject(draw.colorWrite, false);
+  reject(draw.depthTest, false);
+  reject(draw.depthWrite, true);
+  reject(draw.depthFunc, GX_LESS);
+  reject(draw.cull, GX_CULL_NONE);
+  reject(draw.blendMode, GX_BM_NONE);
+  reject(draw.srcBlend, GX_BL_ONE);
+  reject(draw.dstBlend, GX_BL_ONE);
+  reject(draw.alphaFunc, GX_GREATER);
+  reject(state.alphaCompare.comp0, GX_GREATER);
+  reject(state.alphaCompare.op, GX_AOP_XOR);
+  reject(draw.water, d3d9::WaterRole::Murk);
+  reject(draw.waterLayer, AURORA_WATER_SURFACE);
+  draw.secondary = std::make_unique<d3d9::SecondaryTexture>();
+  for (const auto& vertex : draw.vertices) draw.secondary->vertices.push_back({vertex, 0, 0});
+  draw.vertices.clear();
+  EXPECT_TRUE(is_terrain_overlay(draw, state));
+  draw.indices = {1, 2, 1};
+  EXPECT_FALSE(is_terrain_overlay(draw, state));
+}
+
 TEST_F(D3D9Decode, WaterMurkPreservesPaletteCoverageAndVariant) {
   set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
   const std::vector<u8> triangle{0, 0, 8, 9, 10, 11, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 255};
@@ -975,12 +1031,34 @@ TEST(Water, RippleTuningFiltersAcrossSeamsAndPreservesSource) {
   const auto smooth = water_normal(height, 0.35f, 1.f);
   EXPECT_EQ(base.rgba, water_normal(height, 0.35f, 0.f).rgba);
   EXPECT_EQ(flat.rgba[0], 128);
-  EXPECT_GT(strong.rgba[0], base.rgba[0]);
-  EXPECT_LT(smooth.rgba[0], base.rgba[0]);
-  EXPECT_GT(smooth.rgba[4], base.rgba[4]); // the wrapped impulse spreads to x = 1
+  EXPECT_LT(strong.rgba[0], base.rgba[0]);
+  EXPECT_GT(smooth.rgba[0], base.rgba[0]);
+  EXPECT_LT(smooth.rgba[4], base.rgba[4]); // the wrapped impulse spreads to x = 1
   EXPECT_EQ(height.rgba, original);
   EXPECT_TRUE(water_normal(height, 0.35f, -0.1f).rgba.empty());
   EXPECT_TRUE(water_normal(height, 0.35f, 1.1f).rgba.empty());
+}
+
+TEST(Water, DarkCrestsAndPeriodicFineDetail) {
+  using namespace d3d9;
+  Texture mask{16, 16, std::vector<uint8_t>(16 * 16 * 4, 255)};
+  const auto pixel = [](size_t x, size_t y) { return (y * 16 + x) * 4; };
+  // A dark crest at (13,4) also appears at (3,2) in the rotated fine pattern.
+  mask.rgba[pixel(13, 4)] = 0;
+  const auto original = mask.rgba;
+  const auto map = water_normal(mask);
+  EXPECT_EQ(mask.rgba, original);
+  for (auto [x, y] : {std::pair{13, 4}, std::pair{3, 2}}) {
+    // Octahedral RG encodes (x+y, x-y). Both slopes lean away from the peak.
+    EXPECT_LT(map.rgba[pixel(x - 1, y)], 128);
+    EXPECT_LT(map.rgba[pixel(x - 1, y) + 1], 128);
+    EXPECT_GT(map.rgba[pixel(x + 1, y)], 128);
+    EXPECT_LT(map.rgba[pixel(x, y - 1)], 128);
+    EXPECT_GT(map.rgba[pixel(x, y - 1) + 1], 128);
+  }
+  EXPECT_GT(map.rgba[pixel(2, 2)], map.rgba[pixel(12, 4)]);
+  const auto smooth = water_normal(mask, 0.35f, 1.f);
+  EXPECT_GT(smooth.rgba[pixel(2, 2)], map.rgba[pixel(2, 2)]);
 }
 
 TEST(Water, NormalWrapAndInvalidInput) {
@@ -989,9 +1067,9 @@ TEST(Water, NormalWrapAndInvalidInput) {
   height.rgba[8] = 255;
   const auto n = water_normal(height);
   ASSERT_EQ(n.rgba.size(), 12u);
-  EXPECT_GT(n.rgba[0], 128); // left neighbour wraps to the last texel
+  EXPECT_LT(n.rgba[0], 128); // bright trough on the left wraps to the last texel
   EXPECT_EQ(n.rgba[0], n.rgba[1]);
-  EXPECT_LT(n.rgba[4], 128);
+  EXPECT_GT(n.rgba[4], 128);
   EXPECT_EQ(n.rgba[8], 128);
   EXPECT_EQ(n.rgba[9], 128);
   EXPECT_EQ(n.rgba[11], 255);

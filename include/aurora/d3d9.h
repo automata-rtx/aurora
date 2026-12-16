@@ -20,9 +20,19 @@ enum AuroraWaterLayer {
 };
 void aurora_d3d9_water_group(const void* instance, enum AuroraWaterLayer layer);
 
+// Scope a candidate ground overlay to the following GX shape commands.
+#define GX_AURORA_TERRAIN_OVERLAY 0x003D
+void aurora_d3d9_terrain_overlay(int enabled);
+
 // Window thread. Percentages relative to the original ripple conversion (100, 100, 0).
 int aurora_d3d9_has_water_materials(void);
 void aurora_d3d9_set_water_ripples(int strength, int size, int smoothing);
+// Optical density relative to palette-driven attenuation. Zero clears absorption.
+int aurora_d3d9_has_water_density(void);
+void aurora_d3d9_set_water_density(int percent);
+// Switch the registered Remix runtime between MA09 normals and wind waves.
+int aurora_d3d9_has_procedural_water(void);
+void aurora_d3d9_set_procedural_water(int enabled);
 
 // One frame of legacy directional light metadata for D3D9 translation.
 // Unit world-space direction of travel, RGB before the runtime intensity scale.

@@ -92,6 +92,11 @@ void aurora_d3d9_set_sky(int enabled) {
   GX_WRITE_U8(enabled != 0);
 }
 
+void aurora_d3d9_terrain_overlay(int enabled) {
+  GX_WRITE_AURORA(GX_AURORA_TERRAIN_OVERLAY);
+  GX_WRITE_U8(enabled != 0);
+}
+
 void aurora_d3d9_water_group(const void* instance, AuroraWaterLayer layer) {
   GX_WRITE_AURORA(GX_AURORA_WATER_GROUP);
   GX_WRITE_U64(reinterpret_cast<u64>(instance));

@@ -530,6 +530,34 @@ int aurora_d3d9_has_water_materials() {
 #endif
 }
 
+int aurora_d3d9_has_water_density(void) {
+#ifdef AURORA_D3D9
+  return aurora::d3d9::has_water_density();
+#else
+  return 0;
+#endif
+}
+
+void aurora_d3d9_set_water_density(int percent) {
+#ifdef AURORA_D3D9
+  aurora::d3d9::set_water_density(percent);
+#endif
+}
+
+int aurora_d3d9_has_procedural_water(void) {
+#ifdef AURORA_D3D9
+  return aurora::d3d9::has_procedural_water();
+#else
+  return 0;
+#endif
+}
+
+void aurora_d3d9_set_procedural_water(int enabled) {
+#ifdef AURORA_D3D9
+  aurora::d3d9::set_procedural_water(enabled != 0);
+#endif
+}
+
 void aurora_d3d9_set_water_ripples(int strength, int size, int smoothing) {
 #ifdef AURORA_D3D9
   aurora::d3d9::set_water_ripples(strength, size, smoothing);
