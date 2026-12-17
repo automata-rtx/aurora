@@ -544,6 +544,26 @@ void aurora_d3d9_set_water_density(int percent) {
 #endif
 }
 
+int aurora_d3d9_has_water_scattering(void) {
+#ifdef AURORA_D3D9
+  return aurora::d3d9::has_water_scattering();
+#else
+  return 0;
+#endif
+}
+
+void aurora_d3d9_set_water_scattering(int enabled) {
+#ifdef AURORA_D3D9
+  aurora::d3d9::set_water_scattering(enabled != 0);
+#endif
+}
+
+void aurora_d3d9_set_water_waves(int tuned, int wavelength_cm) {
+#ifdef AURORA_D3D9
+  aurora::d3d9::set_water_waves(tuned != 0, wavelength_cm);
+#endif
+}
+
 int aurora_d3d9_has_procedural_water(void) {
 #ifdef AURORA_D3D9
   return aurora::d3d9::has_procedural_water();
@@ -565,12 +585,22 @@ void aurora_d3d9_set_water_ripples(int strength, int size, int smoothing) {
 }
 
 #ifdef AURORA_D3D9
+int aurora_d3d9_has_local_lights(void) {
+  return aurora::d3d9::has_local_lights();
+}
+
+void aurora_d3d9_set_local_lights(const AuroraLocalLight* lights, unsigned count) {
+  aurora::d3d9::set_local_lights(lights, count);
+}
+
 void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) {
   if (aurora::d3d9::active()) {
     aurora::d3d9::set_directional_light(slot, x, y, z, r, g, b);
   }
 }
 #else
+int aurora_d3d9_has_local_lights(void) { return 0; }
+void aurora_d3d9_set_local_lights(const AuroraLocalLight*, unsigned) {}
 void aurora_d3d9_set_directional_light(unsigned, float, float, float, float, float, float) {}
 #endif
 

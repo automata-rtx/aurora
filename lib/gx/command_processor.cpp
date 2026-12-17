@@ -13,6 +13,7 @@
 #include "texture.hpp"
 #if defined(AURORA_D3D9)
 #include "d3d9_decode.hpp"
+#include "wall_normals.hpp"
 #endif
 
 #include <tracy/Tracy.hpp>
@@ -496,15 +497,32 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
 static u64 waterGroup{};
 static AuroraWaterLayer waterLayer{};
 static bool terrainCandidate{};
+static bool wallActive{}, wallValid{};
+static std::vector<d3d9::Draw> wallDraws;
+
+static void wall_group(bool begin) {
+  if (wallActive) {
+    if (!begin && wallValid) {
+      static WallNormals normals;
+      normals.apply(wallDraws);
+    }
+    for (auto& draw : wallDraws) d3d9::enqueue(std::move(draw));
+    wallDraws.clear();
+  }
+  wallActive = wallValid = begin;
+}
+
 static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<const u8> vertices,
                         std::span<const u8> indices = {}) noexcept {
   if (d3d9::offscreen() || vtxCount == 0 || g_gxState.cullMode == GX_CULL_ALL) {
+    if (wallActive) wallValid = false;
     return;
   }
   d3d9::Draw draw;
   GXTexMapID map;
   if (!decode_d3d9_draw(draw, map, g_gxState, prim, fmt, vtxCount, vertices, indices, d3d9::indexed_blending(),
                         d3d9::sky())) {
+    if (wallActive) wallValid = false;
     static std::bitset<256> warned;
     if (!warned.test(static_cast<u8>(prim))) {
       warned.set(static_cast<u8>(prim));
@@ -514,6 +532,7 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
     return;
   }
   if (map != GX_TEXMAP_NULL && !d3d9::bind_texture(draw, map)) {
+    if (wallActive) wallValid = false;
     // Rendering a copy-dependent overlay as opaque white can hide the whole scene.
     static bool warnedTexture = false;
     if (!warnedTexture) {
@@ -525,6 +544,20 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
   draw.waterGroup = waterGroup;
   draw.waterLayer = waterLayer;
   draw.terrainOverlay = terrainCandidate && is_terrain_overlay(draw, g_gxState);
+  if (wallActive) {
+    // Reject the entire group when a neighbour is unavailable or unsafe.
+    // Exclude PN selectors even when native DX9 has already CPU-transformed them.
+    const auto& test = g_gxState.alphaCompare;
+    wallValid &= draw.perspective && !draw.sky && !terrainCandidate && !waterGroup &&
+                 draw.water == d3d9::WaterRole::None && draw.waterLayer == AURORA_WATER_NONE &&
+                 draw.base.texture && draw.colorWrite && draw.depthTest && draw.depthWrite &&
+                 draw.cull == GX_CULL_BACK && draw.blendMode == GX_BM_NONE && draw.alphaFunc == GX_ALWAYS &&
+                 test.comp0 == GX_ALWAYS && test.comp1 == GX_ALWAYS && (test.op == GX_AOP_OR || test.op == GX_AOP_AND) &&
+                 g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_NONE && g_gxState.vtxDesc[GX_VA_NRM] != GX_NONE &&
+                 g_gxState.vtxFmts[fmt].attrs[GX_VA_NRM].cnt == GX_NRM_XYZ;
+    wallDraws.emplace_back(std::move(draw));
+    return;
+  }
   d3d9::enqueue(std::move(draw));
 }
 #endif
@@ -750,6 +783,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
 #if defined(AURORA_D3D9)
     if (d3d9::active()) d3d9::set_sky(enabled);
+#endif
+  } else if (subCmd == GX_AURORA_WALL_GROUP) {
+    [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
+#if defined(AURORA_D3D9)
+    if (d3d9::active()) wall_group(enabled);
 #endif
   } else if (subCmd == GX_AURORA_TERRAIN_OVERLAY) {
     [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;

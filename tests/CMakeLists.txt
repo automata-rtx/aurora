@@ -39,6 +39,21 @@ target_include_directories(time_tests PRIVATE
 target_link_libraries(time_tests PRIVATE gtest gtest_main)
 gtest_discover_tests(time_tests)
 
+if (AURORA_ENABLE_D3D9)
+  add_executable(d3d9_planar_normals_tests d3d9_planar_normals_test.cpp)
+  target_include_directories(d3d9_planar_normals_tests PRIVATE ../include ../lib)
+  target_link_libraries(d3d9_planar_normals_tests PRIVATE gtest gtest_main xxHash::xxhash)
+  gtest_discover_tests(d3d9_planar_normals_tests)
+endif ()
+
+if (AURORA_ENABLE_D3D9 AND EXISTS "${_remix_include}/remix/remix_c.h")
+  add_executable(d3d9_local_lights_tests d3d9_local_lights_test.cpp)
+  target_include_directories(d3d9_local_lights_tests PRIVATE ../include ../lib "${_remix_include}")
+  target_compile_definitions(d3d9_local_lights_tests PRIVATE NOMINMAX)
+  target_link_libraries(d3d9_local_lights_tests PRIVATE gtest gtest_main)
+  gtest_discover_tests(d3d9_local_lights_tests)
+endif ()
+
 add_executable(os_time_tests
   os_time_test.cpp
   os_time_test_stubs.cpp

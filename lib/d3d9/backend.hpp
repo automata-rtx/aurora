@@ -124,9 +124,14 @@ bool has_water_materials() noexcept;
 bool has_water_density() noexcept;
 void set_water_density(int percent) noexcept;
 bool has_procedural_water() noexcept;
+bool has_water_scattering() noexcept;
+void set_water_scattering(bool enabled) noexcept;
+void set_water_waves(bool tuned, int wavelengthCm) noexcept;
 void set_procedural_water(bool enabled) noexcept;
 void set_water_ripples(int strength, int size, int smoothing) noexcept;
 void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept;
+bool has_local_lights() noexcept;
+void set_local_lights(const AuroraLocalLight* lights, unsigned count) noexcept;
 void enqueue(Draw&& draw) noexcept; // FIFO consumer
 void replay() noexcept; // after FIFO drain
 IDirect3DDevice9Ex* device() noexcept;

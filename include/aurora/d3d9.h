@@ -24,21 +24,39 @@ void aurora_d3d9_water_group(const void* instance, enum AuroraWaterLayer layer);
 #define GX_AURORA_TERRAIN_OVERLAY 0x003D
 void aurora_d3d9_terrain_overlay(int enabled);
 
+// Bracket one rigid architectural shape, including all of its GX strips.
+#define GX_AURORA_WALL_GROUP 0x003E
+void aurora_d3d9_wall_group(int enabled);
+
 // Window thread. Percentages relative to the original ripple conversion (100, 100, 0).
 int aurora_d3d9_has_water_materials(void);
 void aurora_d3d9_set_water_ripples(int strength, int size, int smoothing);
 // Optical density relative to palette-driven attenuation. Zero clears absorption.
 int aurora_d3d9_has_water_density(void);
 void aurora_d3d9_set_water_density(int percent);
+int aurora_d3d9_has_water_scattering(void);
+void aurora_d3d9_set_water_scattering(int enabled);
 // Switch the registered Remix runtime between MA09 normals and wind waves.
 int aurora_d3d9_has_procedural_water(void);
 void aurora_d3d9_set_procedural_water(int enabled);
+// Stock uses Remix defaults. Tuned uses the requested peak wavelength in cm.
+void aurora_d3d9_set_water_waves(int tuned, int wavelength_cm);
 
 // One frame of legacy directional light metadata for D3D9 translation.
 // Unit world-space direction of travel, RGB before the runtime intensity scale.
 // Slots 0 and 1 are independent. Omit a slot to clear it next replay.
 // Native raster lighting stays disabled.
 void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b);
+
+// Window thread, before replay. One complete snapshot of retained sphere lights.
+// Positions and radii are in world units. RGB is linear emitted radiance.
+// Skipping submission keeps the previous snapshot. A zero count clears it.
+typedef struct AuroraLocalLight {
+  unsigned scene, actor, role;
+  float x, y, z, radius, r, g, b;
+} AuroraLocalLight;
+int aurora_d3d9_has_local_lights(void);
+void aurora_d3d9_set_local_lights(const AuroraLocalLight* lights, unsigned count);
 
 #ifdef __cplusplus
 }

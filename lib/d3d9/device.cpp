@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -29,6 +30,8 @@
 
 #ifdef AURORA_REMIX_LIGHT_TEST
 #include "../../tests/remix_light_test.hpp"
+#elif defined(AURORA_REMIX_SDK)
+#include "local_lights.hpp"
 #endif
 
 namespace aurora::d3d9 {
@@ -68,6 +71,9 @@ using SetWater = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD);
 SetWater s_setWater{};
 using SetWaterV2 = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD, DWORD);
 SetWaterV2 s_setWaterV2{};
+using SetWaterV3 = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD, DWORD, DWORD);
+SetWaterV3 s_setWaterV3{};
+bool s_waterScattering{};
 DWORD s_waterDensity = 25;
 bool s_proceduralWater{};
 using SetStaticDecal = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DMATERIAL9*);
@@ -77,6 +83,8 @@ remixapi_Interface s_remix{}; // Published only after successful device registra
 #endif
 #ifdef AURORA_REMIX_LIGHT_TEST
 RemixLightTest s_lightTest;
+#elif defined(AURORA_REMIX_SDK)
+LocalLights s_localLights;
 #endif
 ComPtr<IDirect3D9Ex> s_api;
 ComPtr<IDirect3DDevice9Ex> s_device;
@@ -134,6 +142,7 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
     s_initializeRemix = GetProcAddress(s_module, "remixapi_InitializeLibrary");
     s_setWater = reinterpret_cast<SetWater>(GetProcAddress(s_module, "DusklightWaterV1"));
     s_setWaterV2 = reinterpret_cast<SetWaterV2>(GetProcAddress(s_module, "DusklightWaterV2"));
+    s_setWaterV3 = reinterpret_cast<SetWaterV3>(GetProcAddress(s_module, "DusklightWaterV3"));
     s_setStaticDecal = reinterpret_cast<SetStaticDecal>(GetProcAddress(s_module, "DusklightStaticDecalV1"));
   }
   char path[32768]{};
@@ -529,7 +538,7 @@ bool set_water(const Draw& draw, IDirect3DTexture9* image) noexcept {
 bool bind_surface(const WaterSurface& surface, IDirect3DTexture9* image, D3DMATERIAL9& previous) {
   auto* d = s_device.Get();
   const auto& draw = *surface.draw;
-  if (!image || (!s_setWaterV2 && !s_setWater) || FAILED(d->GetMaterial(&previous))) return false;
+  if (!image || (!s_setWaterV3 && !s_setWaterV2 && !s_setWater) || FAILED(d->GetMaterial(&previous))) return false;
   // Retain the original texture in slot zero for Remix replacement lookup.
   // Murk-only surfaces have no directional ripple input and stay smooth.
   IDirect3DTexture9* normal = nullptr;
@@ -549,7 +558,9 @@ bool bind_surface(const WaterSurface& surface, IDirect3DTexture9* image, D3DMATE
   }
   const DWORD palette = surface.murk ? surface.murk->waterColor : 0x00abdce4;
   const DWORD opacity = surface.murk ? surface.murk->waterOpacity : 128;
-  if (s_setWaterV2) {
+  if (s_setWaterV3) {
+    if (!check(s_setWaterV3(d, palette, opacity, s_waterDensity, s_waterScattering), "DusklightWaterV3")) return false;
+  } else if (s_setWaterV2) {
     if (!check(s_setWaterV2(d, palette, opacity, s_waterDensity), "DusklightWaterV2")) return false;
   } else if (!check(s_setWater(d, palette, opacity), "DusklightWaterV1")) return false;
   d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
@@ -729,15 +740,36 @@ IDirect3DDevice9Ex* device() noexcept { return s_device.Get(); }
 void set_vsync(bool vsync) noexcept { s_vsync = vsync; }
 void set_view(const Matrix& view) noexcept { s_view = view; }
 
-bool has_water_materials() noexcept { return active() && (s_setWaterV2 || s_setWater); }
-bool has_water_density() noexcept { return active() && s_setWaterV2; }
+bool has_water_materials() noexcept { return has_water_density() || (active() && s_setWater); }
+bool has_water_density() noexcept { return active() && (s_setWaterV3 || s_setWaterV2); }
+bool has_water_scattering() noexcept { return active() && s_setWaterV3; }
+void set_water_scattering(bool enabled) noexcept { s_waterScattering = enabled; }
 void set_water_density(int percent) noexcept { s_waterDensity = std::clamp(percent, 0, 300); }
 
 bool has_procedural_water() noexcept {
 #ifdef AURORA_REMIX_SDK
-  return active() && s_setWaterV2 && s_remix.SetConfigVariable;
+  return has_water_density() && s_remix.SetConfigVariable;
 #else
   return false;
+#endif
+}
+
+void set_water_waves(bool tuned, int wavelengthCm) noexcept {
+#ifdef AURORA_REMIX_SDK
+  if (!has_procedural_water()) return;
+  // Match the stock dispersion (wavelength / period²) as the peak moves.
+  const int cm = tuned ? std::clamp(wavelengthCm, 10, 200) : 36;
+  const float period = 0.77f * std::sqrt(float(cm) / 36.f);
+  const auto set = [](const char* name, float value, int precision = 2) {
+    char text[24]{};
+    const auto result = std::to_chars(text, text + sizeof(text) - 1, value, std::chars_format::fixed, precision);
+    if (result.ec != std::errc{} || s_remix.SetConfigVariable(name, text) != REMIXAPI_ERROR_CODE_SUCCESS)
+      Log.warn("Remix could not update {}", name);
+  };
+  set("rtx.waterSim.waveSlope", tuned ? 0.05f : 0.035f, 3);
+  set("rtx.waterSim.waveSpread", tuned ? 0.65f : 0.4f);
+  set("rtx.waterSim.wavePeakLengthMeters", float(cm) / 100.f);
+  set("rtx.waterSim.wavePeriodSeconds", period);
 #endif
 }
 
@@ -759,6 +791,20 @@ void set_water_ripples(int strength, int size, int smoothing) noexcept {
   s_rippleSettings = {std::clamp(strength, 0, 300), std::clamp(smoothing, 0, 100)};
   s_rippleScale = 100.f / std::clamp(size, 25, 400);
 }
+bool has_local_lights() noexcept {
+#if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
+  return active() && LocalLights::supported(s_remix);
+#else
+  return false;
+#endif
+}
+
+void set_local_lights(const AuroraLocalLight* lights, unsigned count) noexcept {
+#if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
+  if (has_local_lights() && (lights || !count)) s_localLights.submit(lights, count);
+#endif
+}
+
 void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept {
   if (slot >= s_directionalLights.size()) {
     return;
@@ -811,6 +857,15 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
 
 void replay() noexcept {
 #ifndef AURORA_REMIX_LIGHT_TEST
+#ifdef AURORA_REMIX_SDK
+  if (s_inScene) {
+    const auto result = s_localLights.replay(s_remix);
+    if (result != REMIXAPI_ERROR_CODE_SUCCESS && s_errors < 10) {
+      Log.warn("Remix local light submission failed ({}), retrying", static_cast<uint32_t>(result));
+      ++s_errors;
+    }
+  }
+#endif
   // Remix reads legacy lights even with D3DRS_LIGHTING off. Keep the isolated
   // SDK light test independent and discard stale state on UI-only frames too.
   if (s_inScene && s_initializeRemix) {
@@ -977,6 +1032,11 @@ void shutdown() noexcept {
   s_skyBuffers.clear();
 #ifdef AURORA_REMIX_LIGHT_TEST
   s_lightTest.shutdown(s_remix);
+#elif defined(AURORA_REMIX_SDK)
+  const auto lightResult = s_localLights.shutdown(s_remix);
+  if (lightResult != REMIXAPI_ERROR_CODE_SUCCESS) {
+    Log.warn("Remix local light cleanup failed ({})", static_cast<uint32_t>(lightResult));
+  }
 #endif
 #ifdef AURORA_REMIX_SDK
   if (s_remix.Shutdown) {
