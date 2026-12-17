@@ -500,6 +500,7 @@ static u64 waterGroup{};
 static AuroraWaterLayer waterLayer{};
 static bool terrainCandidate{};
 static bool twilightRoom{};
+static AuroraEmission emission{};
 static bool wallActive{}, wallValid{};
 static std::vector<d3d9::Draw> wallDraws;
 
@@ -563,6 +564,12 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
     }
   }
   draw.terrainOverlay = terrainCandidate && is_terrain_overlay(draw, g_gxState);
+  if (emission != AURORA_EMISSION_NONE && !terrainCandidate && !wallActive) {
+    if (auto rgb = solid_emission_rgb(emission, draw, g_gxState)) {
+      draw.emissionRGB = *rgb;
+      draw.emission = emission;
+    }
+  }
   draw.authoredVertexColor = twilightRoom && !terrainCandidate && is_twilight_room_color(draw, g_gxState);
   d3d9::capture_fog(draw, g_gxState, gfx::get_render_target_size().x);
   if (wallActive) {
@@ -828,6 +835,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
 #if defined(AURORA_D3D9)
     terrainCandidate = enabled;
+#endif
+  } else if (subCmd == GX_AURORA_EMISSION) {
+    [[maybe_unused]] const auto kind = reader.read<u8>();
+#if defined(AURORA_D3D9)
+    emission = kind < AURORA_EMISSION_COUNT ? static_cast<AuroraEmission>(kind) : AURORA_EMISSION_NONE;
 #endif
   } else if (subCmd == GX_AURORA_TWILIGHT_ROOM) {
     [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;

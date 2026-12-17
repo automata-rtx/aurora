@@ -83,6 +83,8 @@ bool s_proceduralWater{};
 using MarkMaterial = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DMATERIAL9*);
 MarkMaterial s_setStaticDecal{};
 MarkMaterial s_setVertexColor{};
+using SetEmission = HRESULT(WINAPI*)(D3DMATERIAL9*, float);
+SetEmission s_setEmission{};
 using SetFog = HRESULT(WINAPI*)(IDirect3DDevice9*, const FogV1*);
 SetFog s_setFog{};
 using SetBloom = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD, DWORD, DWORD, float);
@@ -155,6 +157,7 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
     s_setWaterV2 = reinterpret_cast<SetWaterV2>(GetProcAddress(s_module, "DusklightWaterV2"));
     s_setWaterV3 = reinterpret_cast<SetWaterV3>(GetProcAddress(s_module, "DusklightWaterV3"));
     s_setStaticDecal = reinterpret_cast<MarkMaterial>(GetProcAddress(s_module, "DusklightStaticDecalV1"));
+    s_setEmission = reinterpret_cast<SetEmission>(GetProcAddress(s_module, "DusklightSetEmissionV1"));
     s_setVertexColor = reinterpret_cast<MarkMaterial>(GetProcAddress(s_module, "DusklightSetVertexColorV1"));
   }
   char path[32768]{};
@@ -606,6 +609,40 @@ bool bind_surface(const WaterSurface& surface, IDirect3DTexture9* image, D3DMATE
   return true;
 }
 
+bool mark_emission(const Draw& draw, D3DMATERIAL9& previous) noexcept {
+  if (!s_setEmission) return false;
+  float gain = 1.f;
+  switch (draw.emission) {
+  case AURORA_EMISSION_LAVA: gain = 1.8f; break;
+  case AURORA_EMISSION_WINDOW: gain = 6.f; break;
+  // The arch and dome share a backing that supplies the main light for the arena.
+  case AURORA_EMISSION_SKYLIGHT: gain = 12.f; break;
+  case AURORA_EMISSION_EYE: gain = 0.25f; break;
+  case AURORA_EMISSION_MARK: gain = 0.4f; break;
+  case AURORA_EMISSION_HEART: gain = 0.45f; break;
+  default: break;
+  }
+  // A Beamos pulse can reach true black. Retain its zero multiplier below,
+  // otherwise the default white texture factor flashes for the off frame.
+  if (draw.emissionRGB) {
+    if (!check(s_device->GetMaterial(&previous), "Read emitter material")) return false;
+    auto marked = previous;
+    if (!check(s_setEmission(&marked, gain), "DusklightSetEmissionV1") ||
+        !check(s_device->SetMaterial(&marked), "Bind emitter material")) return false;
+  }
+
+  if (draw.emission == AURORA_EMISSION_WINDOW || draw.emission == AURORA_EMISSION_SKYLIGHT)
+    return true; // Preserve DIFFUSE × TEXTURE.
+  // Remix reads one texture and a live multiplier. Keep the native path intact
+  // and preserve alpha even when the game's colour stage used a two-colour ramp.
+  const DWORD factor = (DWORD(draw.textureAlphaFactor.value_or(255)) << 24) | draw.emissionRGB;
+  s_device->SetRenderState(D3DRS_TEXTUREFACTOR, factor);
+  s_device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
+  s_device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TEXTURE);
+  s_device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+  return draw.emissionRGB != 0;
+}
+
 bool set_material(const Draw& draw, const WaterSurface* surface, D3DMATERIAL9& previous, bool& bound) noexcept {
   auto* d = s_device.Get();
   d->SetRenderState(D3DRS_CULLMODE, draw.cull == GX_CULL_FRONT  ? D3DCULL_CW
@@ -1019,6 +1056,8 @@ void replay() noexcept {
                        check(s_setStaticDecal(d, &previous), "DusklightStaticDecalV1");
     const bool authored = draw.authoredVertexColor && !bound && !draw.terrainOverlay && s_setVertexColor &&
                           check(s_setVertexColor(d, &previous), "DusklightSetVertexColorV1");
+    const bool emissive = draw.emission != AURORA_EMISSION_NONE && !bound && !decal && !authored &&
+                          mark_emission(draw, previous);
     if (authored) apply_room_vertex_gain(draw);
     if (blending != bool(draw.palette)) set_blending(bool(draw.palette));
     transform(D3DTS_VIEW, draw.perspective ? view : identity);
@@ -1054,7 +1093,7 @@ void replay() noexcept {
         submit(draw.vertices.data(), sizeof(Vertex), static_cast<UINT>(count), 0, indexCount);
       }
     }
-    if (bound || decal || authored) check(d->SetMaterial(&previous), "Restore draw material");
+    if (bound || decal || authored || emissive) check(d->SetMaterial(&previous), "Restore draw material");
     if (bound) {
       d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
     }

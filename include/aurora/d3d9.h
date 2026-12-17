@@ -35,6 +35,16 @@ void aurora_d3d9_wall_group(int enabled);
 #define GX_AURORA_TWILIGHT_ROOM 0x0043
 void aurora_d3d9_twilight_room(int enabled);
 
+// Bracket a candidate solid emitter. Aurora validates the actual TEV state at each draw.
+#define GX_AURORA_EMISSION 0x0044
+enum AuroraEmission {
+    AURORA_EMISSION_NONE, AURORA_EMISSION_SWITCH, AURORA_EMISSION_SOL, AURORA_EMISSION_LARGE_SOL,
+    AURORA_EMISSION_BEAMOS, AURORA_EMISSION_BEAMOS_RAMP, AURORA_EMISSION_HEART, AURORA_EMISSION_MARK,
+    AURORA_EMISSION_LAVA, AURORA_EMISSION_WINDOW, AURORA_EMISSION_EYE,
+    AURORA_EMISSION_SKYLIGHT, AURORA_EMISSION_COUNT
+};
+void aurora_d3d9_emission(enum AuroraEmission kind);
+
 // Optional fog trace only. Labels are copied into the FIFO and never used for classification.
 #define GX_AURORA_FOG_LABEL 0x0042
 int aurora_d3d9_fog_trace_enabled(void);

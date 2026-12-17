@@ -862,6 +862,130 @@ TEST_F(D3D9Decode, DestinationMultiplyUsesCompareFloorOnlyForMatchingMaterial) {
   EXPECT_FALSE(draw.tint);
 }
 
+TEST_F(D3D9Decode, SolidEmissionRequiresMarkedOpaqueTextureAndLiveKonst) {
+  state.projType = GX_PERSPECTIVE;
+  state.depthCompare = state.depthUpdate = state.colorUpdate = true;
+  state.depthFunc = GX_LEQUAL;
+  state.blendMode = GX_BM_NONE;
+  state.alphaCompare = {GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0};
+  state.numTevStages = 1;
+  auto& stage = state.tevStages[0];
+  stage.texMapId = GX_TEXMAP0;
+  stage.texCoordId = GX_TEXCOORD0;
+  stage.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO};
+  stage.alphaPass = {GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO};
+  stage.kcSel = GX_TEV_KCSEL_K0;
+  const auto texture = std::make_shared<d3d9::Texture>();
+  const auto sample = [&] {
+    if (!decode({0, 0, 1, 0, 0, 1}) || !draw.tint || map != GX_TEXMAP0) return false;
+    draw.base.texture = texture;
+    return true;
+  };
+  state.kcolors[0] = {0, 0, 0, 1};
+  ASSERT_TRUE(sample());
+  EXPECT_EQ(solid_emission_rgb(AURORA_EMISSION_SWITCH, draw, state), 0u);
+  state.kcolors[0] = {0.5f, 0.5f, 0.5f, 1};
+  ASSERT_TRUE(sample());
+  EXPECT_EQ(draw.tint->high, 0x808080u);
+  EXPECT_TRUE(solid_emission_rgb(AURORA_EMISSION_SWITCH, draw, state));
+  EXPECT_FALSE(solid_emission_rgb(AURORA_EMISSION_NONE, draw, state));
+  EXPECT_FALSE(solid_emission_rgb(AURORA_EMISSION_SOL, draw, state));
+
+  stage.kcSel = GX_TEV_KCSEL_K1;
+  stage.alphaPass = {GX_CA_ZERO, GX_CA_KONST, GX_CA_TEXA, GX_CA_ZERO};
+  state.kcolors[1] = {140.f / 255, 210.f / 255, 1, 1};
+  ASSERT_TRUE(sample());
+  EXPECT_EQ(draw.tint->high, 0x8cd2ffu);
+  EXPECT_TRUE(solid_emission_rgb(AURORA_EMISSION_SOL, draw, state));
+  EXPECT_FALSE(solid_emission_rgb(AURORA_EMISSION_SWITCH, draw, state));
+  const auto reject = [&](auto& field, auto value) {
+    const auto saved = field;
+    field = value;
+    EXPECT_FALSE(solid_emission_rgb(AURORA_EMISSION_SOL, draw, state));
+    field = saved;
+  };
+  reject(draw.sky, true);
+  reject(draw.terrainOverlay, true);
+  reject(draw.authoredVertexColor, true);
+  reject(draw.waterLayer, AURORA_WATER_SURFACE);
+  reject(draw.depthWrite, false);
+  reject(draw.blendMode, GX_BM_BLEND);
+  reject(state.alphaCompare.comp0, GX_GEQUAL);
+  reject(state.numTevStages, 2);
+  reject(stage.colorOp.scale, GX_CS_SCALE_4);
+  reject(stage.colorPass.c, GX_CC_RASC);
+  reject(stage.texMapId, GX_TEXMAP1);
+  draw.base.texture.reset();
+  EXPECT_FALSE(solid_emission_rgb(AURORA_EMISSION_SOL, draw, state));
+}
+
+TEST_F(D3D9Decode, SolidEmissionFollowsBrightRegisterAndCutoutCoverage) {
+  state.projType = GX_PERSPECTIVE;
+  state.depthCompare = state.depthUpdate = state.colorUpdate = true;
+  state.depthFunc = GX_LEQUAL;
+  state.blendMode = GX_BM_NONE;
+  state.alphaCompare = {GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0};
+  state.numTevStages = 1;
+  auto& stage = state.tevStages[0];
+  stage.texMapId = GX_TEXMAP0;
+  stage.texCoordId = GX_TEXCOORD0;
+  stage.colorPass = {GX_CC_ZERO, GX_CC_C2, GX_CC_TEXC, GX_CC_ZERO};
+  stage.alphaPass = {GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO};
+  stage.colorOp.scale = GX_CS_SCALE_4;
+  state.colorRegs[GX_TEVREG2] = {1, 0, 0.5f, 1};
+  state.colorRegs[GX_TEVREG1] = {1, 0.5f, 0, 1};
+  const auto rgb = [&](AuroraEmission kind) {
+    EXPECT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+    EXPECT_EQ(map, GX_TEXMAP0);
+    draw.base.texture = std::make_shared<d3d9::Texture>();
+    return solid_emission_rgb(kind, draw, state);
+  };
+  EXPECT_EQ(rgb(AURORA_EMISSION_BEAMOS), 0xff0080u);
+  EXPECT_FALSE(rgb(AURORA_EMISSION_MARK));
+  stage.colorOp.scale = GX_CS_SCALE_2;
+  EXPECT_EQ(rgb(AURORA_EMISSION_EYE), 0xff0080u);
+  state.alphaCompare = {GX_GEQUAL, 128, GX_AOP_AND, GX_LEQUAL, 255};
+  EXPECT_EQ(rgb(AURORA_EMISSION_MARK), 0xff0080u);
+  EXPECT_EQ(draw.alphaFunc, GX_GEQUAL);
+  EXPECT_EQ(draw.alphaRef, 128u);
+  EXPECT_FALSE(rgb(AURORA_EMISSION_EYE));
+  state.alphaCompare.ref0 = 127;
+  EXPECT_FALSE(rgb(AURORA_EMISSION_MARK));
+  state.alphaCompare = {GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0};
+  stage.colorPass.a = GX_CC_C1;
+  EXPECT_EQ(rgb(AURORA_EMISSION_BEAMOS_RAMP), 0xff0080u);
+  state.colorRegs[GX_TEVREG2] = {0, 0, 0, 1};
+  EXPECT_EQ(rgb(AURORA_EMISSION_BEAMOS_RAMP), 0u);
+  stage.colorPass = {GX_CC_C2, GX_CC_C1, GX_CC_TEXC, GX_CC_ZERO};
+  stage.indTexMtxId = GX_ITM_0;
+  EXPECT_EQ(rgb(AURORA_EMISSION_LAVA), 0xff8000u);
+  EXPECT_FALSE(rgb(AURORA_EMISSION_HEART));
+  stage.indTexMtxId = GX_ITM_OFF;
+  stage.colorPass.a = GX_CC_KONST;
+  stage.kcSel = GX_TEV_KCSEL_K1;
+  stage.colorOp.scale = GX_CS_SCALE_4;
+  EXPECT_EQ(rgb(AURORA_EMISSION_HEART), 0xff8000u);
+  stage.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO};
+  state.kcolors[1] = {0.5f, 1, 1, 1};
+  EXPECT_EQ(rgb(AURORA_EMISSION_LARGE_SOL), 0x80ffffu);
+  EXPECT_FALSE(rgb(AURORA_EMISSION_SOL));
+
+  stage.colorPass = {GX_CC_KONST, GX_CC_TEXC, GX_CC_RASC, GX_CC_C0};
+  stage.channelId = GX_COLOR0A0;
+  stage.kcSel = GX_TEV_KCSEL_K0;
+  state.numChans = 1;
+  state.colorChannelConfig[0].matSrc = GX_SRC_VTX;
+  for (auto kind : {AURORA_EMISSION_WINDOW, AURORA_EMISSION_SKYLIGHT}) {
+    state.colorChannelConfig[0].lightingEnabled = false;
+    state.vtxDesc[GX_VA_CLR0] = GX_NONE;
+    EXPECT_FALSE(rgb(kind));
+    state.vtxDesc[GX_VA_CLR0] = GX_DIRECT;
+    EXPECT_EQ(solid_emission_rgb(kind, draw, state), 0xffffffu);
+    state.colorChannelConfig[0].lightingEnabled = true;
+    EXPECT_FALSE(solid_emission_rgb(kind, draw, state));
+  }
+}
+
 TEST_F(D3D9Decode, TwilightRoomColorRequiresOpaqueLitVertexCloudRecipe) {
   set(GX_VA_NRM, GX_DIRECT, GX_NRM_XYZ, GX_S8, 6);
   set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);

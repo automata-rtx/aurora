@@ -992,6 +992,69 @@ bool build_indices(std::vector<u16>& result, GXPrimitive prim, u16 count, Bytes 
 }
 } // namespace
 
+std::optional<u32> solid_emission_rgb(AuroraEmission kind, const d3d9::Draw& draw, const GXState& state) noexcept {
+  if (!draw.perspective || draw.sky || draw.waterGroup || draw.waterLayer != AURORA_WATER_NONE ||
+      draw.water != d3d9::WaterRole::None || draw.terrainOverlay || draw.authoredVertexColor || draw.secondary ||
+      !draw.base.texture || !draw.colorWrite || !draw.depthTest || !draw.depthWrite || draw.depthFunc != GX_LEQUAL ||
+      draw.blendMode != GX_BM_NONE || state.numTevStages != 1) return std::nullopt;
+
+  const auto& test = state.alphaCompare;
+  if (kind == AURORA_EMISSION_MARK) {
+    // Only the original shadow markings' coverage. Never change or disable the alpha test.
+    if (test.comp0 != GX_GEQUAL || test.ref0 != 128 || test.op != GX_AOP_AND || test.comp1 != GX_LEQUAL ||
+        test.ref1 != 255 || draw.alphaFunc != GX_GEQUAL || draw.alphaRef != 128) return std::nullopt;
+  } else if (draw.alphaFunc != GX_ALWAYS || test.comp0 != GX_ALWAYS || test.comp1 != GX_ALWAYS ||
+             (test.op != GX_AOP_OR && test.op != GX_AOP_AND)) return std::nullopt;
+
+  const auto& stage = state.tevStages[0];
+  if (stage.texMapId != GX_TEXMAP0 || stage.texCoordId != GX_TEXCOORD0 ||
+      stage.tevSwapTex >= MaxTevSwap || state.tevSwapTable[stage.tevSwapTex] ||
+      (kind != AURORA_EMISSION_LAVA && !plain_sample(state, stage))) return std::nullopt;
+  const auto& c = stage.colorPass;
+  const auto scale = stage.colorOp.scale;
+  if (stage.colorOp != TevOp{GX_TEV_ADD, GX_TB_ZERO, scale}) return std::nullopt;
+  const auto reg = [&](GXTevRegID id) -> std::optional<u32> {
+    return material_color(state.colorRegs[id]) & 0xffffffu;
+  };
+
+  // GX scales compensate for the original lighting. Keep the live colour ratios and
+  // tune radiance separately. For two-colour ramps only the bright end emits.
+  switch (kind) {
+  case AURORA_EMISSION_SWITCH:
+  case AURORA_EMISSION_SOL:
+  case AURORA_EMISSION_LARGE_SOL:
+    if (scale != (kind == AURORA_EMISSION_LARGE_SOL ? GX_CS_SCALE_4 : GX_CS_SCALE_1) ||
+        c != ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO} ||
+        stage.kcSel != (kind == AURORA_EMISSION_SWITCH ? GX_TEV_KCSEL_K0 : GX_TEV_KCSEL_K1)) return std::nullopt;
+    return material_color(state.kcolors[stage.kcSel - GX_TEV_KCSEL_K0]) & 0xffffffu;
+  case AURORA_EMISSION_BEAMOS:
+  case AURORA_EMISSION_EYE:
+  case AURORA_EMISSION_MARK:
+    if (kind == AURORA_EMISSION_BEAMOS ? scale != GX_CS_SCALE_4 :
+        (scale != GX_CS_SCALE_1 && scale != GX_CS_SCALE_2)) return std::nullopt;
+    return c == ColorPass{GX_CC_ZERO, GX_CC_C2, GX_CC_TEXC, GX_CC_ZERO} ? reg(GX_TEVREG2) : std::nullopt;
+  case AURORA_EMISSION_BEAMOS_RAMP:
+    return scale == GX_CS_SCALE_2 && c == ColorPass{GX_CC_C1, GX_CC_C2, GX_CC_TEXC, GX_CC_ZERO}
+               ? reg(GX_TEVREG2) : std::nullopt;
+  case AURORA_EMISSION_HEART:
+    return scale == GX_CS_SCALE_4 && stage.kcSel == GX_TEV_KCSEL_K1 &&
+           c == ColorPass{GX_CC_KONST, GX_CC_C1, GX_CC_TEXC, GX_CC_ZERO} ? reg(GX_TEVREG1) : std::nullopt;
+  case AURORA_EMISSION_WINDOW:
+  case AURORA_EMISSION_SKYLIGHT:
+    if (scale != GX_CS_SCALE_4 || stage.kcSel != GX_TEV_KCSEL_K0 || !state.numChans ||
+        state.colorChannelConfig[0].lightingEnabled || state.colorChannelConfig[0].matSrc != GX_SRC_VTX ||
+        state.vtxDesc[GX_VA_CLR0] == GX_NONE || (stage.channelId != GX_COLOR0A0 && stage.channelId != GX_COLOR0) ||
+        stage.tevSwapRas >= MaxTevSwap || state.tevSwapTable[stage.tevSwapRas] || draw.tint ||
+        c != ColorPass{GX_CC_KONST, GX_CC_TEXC, GX_CC_RASC, GX_CC_C0}) return std::nullopt;
+    return 0xffffffu; // The vertices supply the actual colour.
+  case AURORA_EMISSION_LAVA:
+    // The indirect map distorts UVs on GX. Sample only the original intensity mask.
+    return scale == GX_CS_SCALE_2 && c == ColorPass{GX_CC_C2, GX_CC_C1, GX_CC_TEXC, GX_CC_ZERO}
+               ? reg(GX_TEVREG1) : std::nullopt;
+  default: return std::nullopt;
+  }
+}
+
 bool is_twilight_room_color(const d3d9::Draw& draw, const GXState& state) noexcept {
   const auto& test = state.alphaCompare;
   if (!draw.perspective || draw.sky || draw.waterGroup || draw.waterLayer != AURORA_WATER_NONE ||

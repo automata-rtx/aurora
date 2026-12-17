@@ -101,6 +101,8 @@ struct Draw {
   WaterRole water{};
   uint64_t waterGroup{};
   AuroraWaterLayer waterLayer{};
+  AuroraEmission emission{};
+  uint32_t emissionRGB{}; // Live bright endpoint for the marked draw only.
   WaterVariant waterVariant{};
   uint8_t waterOpacity{}; // K3.a for murk and textured shimmer, alpha bias for additive
   uint8_t waterTintAlpha{}; // Twilight MA06 display coverage, separate from medium density

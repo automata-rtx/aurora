@@ -105,6 +105,11 @@ void aurora_d3d9_wall_group(int enabled) {
   GX_WRITE_U8(enabled != 0);
 }
 
+void aurora_d3d9_emission(AuroraEmission kind) {
+  GX_WRITE_AURORA(GX_AURORA_EMISSION);
+  GX_WRITE_U8(static_cast<u8>(kind));
+}
+
 void aurora_d3d9_twilight_room(int enabled) {
   GX_WRITE_AURORA(GX_AURORA_TWILIGHT_ROOM);
   GX_WRITE_U8(enabled != 0);
