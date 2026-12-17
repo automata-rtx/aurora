@@ -8,6 +8,9 @@
 #include "../../window.hpp"
 
 #include "../../gx/fifo.hpp"
+#ifdef AURORA_D3D9
+#include "../../d3d9/fog.hpp"
+#endif
 
 static void GXWriteString(const char* label) {
   auto length = strlen(label);
@@ -101,6 +104,17 @@ void aurora_d3d9_wall_group(int enabled) {
   GX_WRITE_AURORA(GX_AURORA_WALL_GROUP);
   GX_WRITE_U8(enabled != 0);
 }
+
+void aurora_d3d9_fog_label(const char* name) {
+  GX_WRITE_AURORA(GX_AURORA_FOG_LABEL);
+  GXWriteString(name ? name : "");
+}
+
+#ifdef AURORA_D3D9
+int aurora_d3d9_fog_trace_enabled(void) { return aurora::d3d9::fog_tracing(); }
+#else
+int aurora_d3d9_fog_trace_enabled(void) { return 0; }
+#endif
 
 void aurora_d3d9_set_bloom(const AuroraBloom* bloom) {
   GX_WRITE_AURORA(GX_AURORA_BLOOM);

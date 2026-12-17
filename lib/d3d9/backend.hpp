@@ -95,12 +95,14 @@ struct Draw {
   std::vector<uint16_t> indices; // triangle list
   Matrix modelView{Identity}, projection{Identity}; // projection already converted to forward [0,1] Z
   bool perspective{};
+  uint32_t fogIndex{}; // Frame-local metadata, zero means no GX fog.
   bool sky{}, rasterAlphaOnly{}, terrainOverlay{};
   WaterRole water{};
   uint64_t waterGroup{};
   AuroraWaterLayer waterLayer{};
   WaterVariant waterVariant{};
   uint8_t waterOpacity{}; // K3.a for murk and textured shimmer, alpha bias for additive
+  uint8_t waterTintAlpha{}; // Twilight MA06 display coverage, separate from medium density
   uint32_t waterColor{}; // ARGB C1 for murk and additive, K1 for shimmer
   TextureStage base;
   float x{}, y{}, width{}, height{}, minZ{}, maxZ{1.f};

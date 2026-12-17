@@ -1,4 +1,5 @@
 #include "backend.hpp"
+#include "fog.hpp"
 #include "texture.hpp"
 #include "water_normal.hpp"
 #include "water.hpp"
@@ -78,6 +79,8 @@ DWORD s_waterDensity = 25;
 bool s_proceduralWater{};
 using SetStaticDecal = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DMATERIAL9*);
 SetStaticDecal s_setStaticDecal{};
+using SetFog = HRESULT(WINAPI*)(IDirect3DDevice9*, const FogV1*);
+SetFog s_setFog{};
 using SetBloom = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD, DWORD, DWORD, float);
 SetBloom s_setBloom{};
 AuroraBloom s_bloom{};
@@ -190,6 +193,7 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
       s_remix = sdk;
       // The bloom export enqueues work on the registered device's command stream.
       s_setBloom = reinterpret_cast<SetBloom>(GetProcAddress(s_module, "DusklightBloomV1"));
+      s_setFog = reinterpret_cast<SetFog>(GetProcAddress(s_module, "DusklightFogV1"));
       Log.info("Registered D3D9Ex device with Remix SDK {}.{}.{}", REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR,
                REMIXAPI_VERSION_PATCH);
     } else {
@@ -568,6 +572,8 @@ bool bind_surface(const WaterSurface& surface, IDirect3DTexture9* image, D3DMATE
   } else if (s_setWaterV2) {
     if (!check(s_setWaterV2(d, palette, opacity, s_waterDensity), "DusklightWaterV2")) return false;
   } else if (!check(s_setWater(d, palette, opacity), "DusklightWaterV1")) return false;
+  // Unused by the water texture stages. Remix snapshots this display tint per draw.
+  d->SetRenderState(D3DRS_TEXTUREFACTOR, surface.display_tint(s_waterDensity));
   d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
   d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
   d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
@@ -853,6 +859,7 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
     return false;
   }
   s_inScene = true;
+  begin_fog_frame(s_setFog != nullptr);
   s_sky = false;
   s_bloom = {};
   s_directionalLights = {};
@@ -863,6 +870,8 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
 }
 
 void replay() noexcept {
+  finish_fog_trace();
+  if (s_inScene && s_setFog) check(s_setFog(s_device.Get(), nullptr), "Reset DusklightFogV1");
   // The game resolves bloom late in the GX stream. Replay has the entire frame
   // here, before any D3D draw can trigger Remix injection. Send UNSET on gaps.
   if (s_inScene && s_setBloom) {
@@ -939,6 +948,7 @@ void replay() noexcept {
   }
   const auto surfaces = has_water_materials() ? water_surfaces(s_draws) : std::vector<WaterSurface>{};
   auto nextSurface = surfaces.begin();
+  uint32_t currentFog = 0;
   for (const auto& draw : s_draws) {
     const auto* surface = nextSurface != surfaces.end() && nextSurface->draw == &draw ? &*nextSurface++ : nullptr;
     if (surface && surface->skip) continue;
@@ -959,6 +969,17 @@ void replay() noexcept {
     D3DMATERIAL9 previous;
     bool bound = false;
     if (!set_material(draw, surface, previous, bound)) continue;
+    // Scope the runtime metadata to the actual draw order, including every split palette batch.
+    // The merged shimmer draw owns the skipped murk layer's colour and atmospheric fog.
+    const uint32_t fogIndex = bound ? surface->fog_index() : (draw.water == WaterRole::Murk ? 0 : draw.fogIndex);
+    if (s_setFog && fogIndex != currentFog) {
+      if (check(s_setFog(d, fog_data(fogIndex)), "DusklightFogV1")) {
+        currentFog = fogIndex;
+      } else {
+        check(s_setFog(d, nullptr), "Clear rejected DusklightFogV1");
+        currentFog = 0;
+      }
+    }
     const bool decal = draw.terrainOverlay && !bound && s_setStaticDecal &&
                        check(s_setStaticDecal(d, &previous), "DusklightStaticDecalV1");
     if (blending != bool(draw.palette)) set_blending(bool(draw.palette));
@@ -1013,6 +1034,7 @@ void replay() noexcept {
       disable_stage(1);
     }
   }
+  if (currentFog) check(s_setFog(d, nullptr), "Clear DusklightFogV1");
   if (blending) set_blending(false);
   d->SetFVF(vertexFormat | D3DFVF_TEX1);
   d->SetTexture(0, nullptr);
@@ -1069,6 +1091,7 @@ void shutdown() noexcept {
   s_device.Reset();
   s_api.Reset();
   s_setBloom = nullptr;
+  s_setFog = nullptr;
   s_bloom = {};
   // Explicit unload can hang after Remix device destruction, even without SDK registration.
   // Retain one module reference until process exit and reuse it on recreation.

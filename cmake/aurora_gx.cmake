@@ -48,7 +48,7 @@ add_library(aurora_gx STATIC
 )
 add_library(aurora::gx ALIAS aurora_gx)
 if (AURORA_ENABLE_D3D9)
-    target_sources(aurora_gx PRIVATE lib/gx/d3d9_decode.cpp lib/d3d9/texture.cpp)
+    target_sources(aurora_gx PRIVATE lib/gx/d3d9_decode.cpp lib/gx/d3d9_fog.cpp lib/d3d9/texture.cpp)
     target_compile_definitions(aurora_gx PRIVATE AURORA_D3D9)
 endif ()
 set_target_properties(aurora_gx PROPERTIES FOLDER "aurora")

@@ -16,7 +16,8 @@ enum AuroraWaterLayer {
   AURORA_WATER_SURFACE,
   AURORA_WATER_MURK,
   AURORA_WATER_GLINT,
-  AURORA_WATER_WAVES
+  AURORA_WATER_WAVES,
+  AURORA_WATER_TWILIGHT_MURK
 };
 void aurora_d3d9_water_group(const void* instance, enum AuroraWaterLayer layer);
 
@@ -27,6 +28,11 @@ void aurora_d3d9_terrain_overlay(int enabled);
 // Bracket one rigid architectural shape, including all of its GX strips.
 #define GX_AURORA_WALL_GROUP 0x003E
 void aurora_d3d9_wall_group(int enabled);
+
+// Optional fog trace only. Labels are copied into the FIFO and never used for classification.
+#define GX_AURORA_FOG_LABEL 0x0042
+int aurora_d3d9_fog_trace_enabled(void);
+void aurora_d3d9_fog_label(const char* name);
 
 // One resolved snapshot per GX frame. Omission releases control to Remix.
 #define GX_AURORA_BLOOM 0x003F

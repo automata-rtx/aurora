@@ -12,6 +12,8 @@
 #include "shader_info.hpp"
 #include "texture.hpp"
 #if defined(AURORA_D3D9)
+#include "../d3d9/fog.hpp"
+#include "../d3d9/water.hpp"
 #include "d3d9_decode.hpp"
 #include "wall_normals.hpp"
 #endif
@@ -542,8 +544,25 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
     return;
   }
   draw.waterGroup = waterGroup;
-  draw.waterLayer = waterLayer;
+  const bool twilightMurk = waterLayer == AURORA_WATER_TWILIGHT_MURK;
+  draw.waterLayer = twilightMurk ? AURORA_WATER_MURK : waterLayer;
+  if (twilightMurk && draw.water == d3d9::WaterRole::Murk &&
+      draw.waterVariant == d3d9::WaterVariant::Default && map != GX_TEXMAP_NULL) {
+    const auto& obj = g_gxState.loadedTextures[map];
+    const auto levels = obj.mip_count();
+    std::array<size_t, 8> ends{};
+    if (obj.format() == GX_TF_I4 && levels > 1 && levels <= ends.size() && obj.lod_bias() > 0.f) {
+      for (u32 i = 0; i < levels; ++i)
+        ends[i] = texture::texture_source_size(obj.format(), obj.width(), obj.height(), i + 1);
+      const auto bytes = ends[levels - 1];
+      if (bytes && bytes <= 16384) {
+        draw.waterTintAlpha = d3d9::murk_ramp_alpha({static_cast<const u8*>(obj.data), bytes},
+            {ends.data(), levels}, u8(draw.waterColor >> 24), draw.waterOpacity);
+      }
+    }
+  }
   draw.terrainOverlay = terrainCandidate && is_terrain_overlay(draw, g_gxState);
+  d3d9::capture_fog(draw, g_gxState, gfx::get_render_target_size().x);
   if (wallActive) {
     // Reject the entire group when a neighbour is unavailable or unsafe.
     // Exclude PN selectors even when native DX9 has already CPU-transformed them.
@@ -784,6 +803,12 @@ void handle_aurora(ByteReader& reader) noexcept {
 #if defined(AURORA_D3D9)
     if (d3d9::active()) d3d9::set_sky(enabled);
 #endif
+  } else if (subCmd == GX_AURORA_FOG_LABEL) {
+#if defined(AURORA_D3D9)
+    d3d9::fog_label(reader.read_string());
+#else
+    reader.skip(reader.read<u16>());
+#endif
   } else if (subCmd == GX_AURORA_BLOOM) {
     [[maybe_unused]] const AuroraBloom bloom{
         static_cast<AuroraBloomMode>(reader.read<u8>()),
@@ -807,7 +832,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     [[maybe_unused]] const auto layer = reader.read<u8>();
 #if defined(AURORA_D3D9)
     waterGroup = group;
-    waterLayer = layer <= AURORA_WATER_WAVES ? static_cast<AuroraWaterLayer>(layer) : AURORA_WATER_NONE;
+    waterLayer = layer <= AURORA_WATER_TWILIGHT_MURK ? static_cast<AuroraWaterLayer>(layer) : AURORA_WATER_NONE;
 #endif
   } else if (subCmd == GX_AURORA_BEGIN_OFFSCREEN) {
     const u32 width = reader.read<u32>();

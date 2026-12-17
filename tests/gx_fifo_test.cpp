@@ -2610,6 +2610,22 @@ TEST_F(GXFifoTest, Viewport_DecodesLogicalViewportState) {
   EXPECT_FLOAT_EQ(g_gxState.renderViewport.height, 480.0f);
 }
 
+TEST_F(GXFifoTest, Fog_LabelCopiesNameAndPreservesFollowingCommand) {
+  char name[] = "aa_Snow_lowMt_v";
+  aurora_d3d9_fog_label(name);
+  name[0] = 'X';
+  aurora_d3d9_fog_label(nullptr);
+  GXSetViewportRender(100.f, 50.f, 1280.f, 720.f, 0.f, 1.f);
+  const auto bytes = capture_fifo();
+  ASSERT_GT(bytes.size(), 5u + sizeof(name));
+  EXPECT_EQ(bytes[2], GX_AURORA_FOG_LABEL);
+  EXPECT_EQ(bytes[4], sizeof(name) - 1);
+  EXPECT_EQ(bytes[5], 'a');
+  reset_gx_state();
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.renderViewport.width, 1280.f);
+}
+
 TEST_F(GXFifoTest, Bloom_SnapshotsValuesAndPreservesNextCommand) {
   AuroraBloom bloom{AURORA_BLOOM_CLASSIC, 40, 70, 135, 0, 1, 0xcfb138d2, 0xffffff60, 0.5f};
   aurora_d3d9_set_bloom(&bloom);

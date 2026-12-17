@@ -1,5 +1,7 @@
 #include "gx/d3d9_decode.hpp"
 #include "gx/gx.hpp"
+#include "gx_test_common.hpp"
+#include "d3d9/fog.hpp"
 #include "d3d9/water.hpp"
 #include "d3d9/water_normal.hpp"
 
@@ -31,6 +33,99 @@ protected:
     return decode_d3d9_draw(draw, map, state, prim, GX_VTXFMT2, count, vertices, indices);
   }
 };
+
+TEST_F(GXFifoTest, Fog_FinalRegistersSurviveDecodeAndViewportAdjustment) {
+  GXFogAdjTable table{{260, 260, 270, 280, 290, 300, 310, 320, 330, 340}};
+  GXSetFog(GX_FOG_PERSP_LIN, -3000.f, 60000.f, 10.f, 160000.f, {182, 120, 88, 255});
+  GXSetFogRangeAdj(GX_TRUE, 320, &table);
+  decode_fifo(capture_fifo());
+  auto& state = gxState();
+  state.projType = GX_PERSPECTIVE;
+  state.proj.m2 = {0, 0, -10.f / 159990.f, -1600000.f / 159990.f};
+  state.proj.m3 = {0, 0, -1, 0};
+  state.vtxDesc[GX_VA_POS] = GX_DIRECT;
+  state.vtxFmts[GX_VTXFMT2].attrs[GX_VA_POS] = {GX_POS_XY, GX_U8, 0};
+  state.pnMtx[0].pos = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+  state.pnMtx[0].nrm = state.pnMtx[0].pos;
+  state.logicalViewport = {0, 0, 640, 480, 0, 1};
+  state.renderViewport = {320, 0, 1280, 720, 0, 1};
+  d3d9::Draw draw;
+  GXTexMapID map{};
+  const std::array<u8, 6> triangle{0, 0, 1, 0, 0, 1};
+  ASSERT_TRUE(decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, triangle));
+  d3d9::begin_fog_frame(true);
+  d3d9::capture_fog(draw, state, 1920);
+  const auto* data = d3d9::fog_data(draw.fogIndex);
+  ASSERT_NE(data, nullptr);
+  EXPECT_EQ(data->rgb, 0xb67858u);
+  EXPECT_EQ(data->type, 2u);
+  EXPECT_FLOAT_EQ(data->xScale, 3.f);
+  EXPECT_FLOAT_EQ(data->xBias, -1.5f);
+  EXPECT_FLOAT_EQ(data->k[2], 280.f / 64.f);
+  EXPECT_FLOAT_EQ(data->k[3], 270.f / 64.f);
+  EXPECT_LT(data->c, 0.f);
+  // Compare against Aurora's original reversed-Z projection, including BP quantization.
+  for (double z : {10., 1000., 15000., 60000.}) {
+    const double projected = 1. - state.proj.m2[2] + state.proj.m2[3] / z;
+    const double expected = state.fog.a / (state.fog.b - projected) - state.fog.c;
+    EXPECT_NEAR(data->a * z / (data->bMinusP * z + data->negQ) - data->c, expected, 1e-6);
+  }
+  d3d9::finish_fog_trace();
+}
+
+TEST_F(D3D9Decode, Fog_SnapshotsAndDeduplicatesOnlyEligibleDrawsWithinFrame) {
+  state.projType = GX_PERSPECTIVE;
+  state.proj.m2 = {0, 0, -0.01f, -1.f};
+  state.proj.m3 = {0, 0, -1, 0};
+  state.fog.type = GX_FOG_PERSP_LIN;
+  state.fog.a = 0.001f;
+  state.fog.b = 1.01f;
+  state.fog.color = {1, 0, 0, 1};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  d3d9::begin_fog_frame(true);
+  const auto capture = [&] {
+    d3d9::capture_fog(draw, state, 640);
+    return draw.fogIndex;
+  };
+  const auto first = capture();
+  ASSERT_NE(first, 0u);
+  EXPECT_EQ(capture(), first);
+  state.fog.color = {0, 1, 0, 1};
+  EXPECT_NE(capture(), first);
+  ASSERT_NE(d3d9::fog_data(first), nullptr);
+  EXPECT_EQ(d3d9::fog_data(first)->rgb, 0xff0000u);
+  EXPECT_EQ(d3d9::fog_data(first)->xScale, 0.f);
+  state.fog.color = {1, 0, 0, 1};
+  EXPECT_EQ(capture(), first);
+  draw.sky = true;
+  EXPECT_EQ(capture(), 0u);
+  draw.sky = false;
+  draw.waterLayer = AURORA_WATER_SURFACE;
+  EXPECT_EQ(capture(), 0u);
+  draw.waterGroup = 1;
+  draw.water = d3d9::WaterRole::Shimmer;
+  EXPECT_EQ(capture(), 0u);
+  draw.waterLayer = AURORA_WATER_MURK;
+  EXPECT_EQ(capture(), 0u);
+  draw.water = d3d9::WaterRole::Murk;
+  EXPECT_EQ(capture(), first);
+  draw.waterGroup = 0;
+  EXPECT_EQ(capture(), 0u);
+  draw.water = d3d9::WaterRole::None;
+  draw.waterLayer = AURORA_WATER_NONE;
+  draw.perspective = false;
+  EXPECT_EQ(capture(), 0u);
+  draw.perspective = true;
+  state.fog.type = GX_FOG_NONE;
+  EXPECT_EQ(capture(), 0u);
+  state.fog.type = GX_FOG_PERSP_EXP2;
+  state.fog.a = 0.f;
+  EXPECT_EQ(capture(), 0u);
+  d3d9::finish_fog_trace();
+  d3d9::begin_fog_frame(false);
+  EXPECT_EQ(d3d9::fog_data(first), nullptr);
+  d3d9::finish_fog_trace();
+}
 
 TEST_F(D3D9Decode, SkyDomeAndHazeUseRegisterAndIndependentCoverage) {
   const std::vector<u8> triangle{0, 0, 1, 0, 0, 1};
@@ -998,6 +1093,8 @@ TEST(Water, SelectOwnerWithinInstanceOnly) {
   draws[7].srcBlend = GX_BL_SRCALPHA;
   draws[7].dstBlend = GX_BL_ONE;
   setup(8, 1, AURORA_WATER_NONE, WaterRole::None); // shoreline
+  draws[0].fogIndex = 4;
+  draws[2].fogIndex = 8;
   const auto plan = water_surfaces(draws);
   ASSERT_EQ(plan.size(), 7u);
   EXPECT_TRUE(plan[0].skip);
@@ -1006,10 +1103,34 @@ TEST(Water, SelectOwnerWithinInstanceOnly) {
   EXPECT_EQ(plan[2].murk, &draws[2]);
   EXPECT_FALSE(plan[3].skip);
   EXPECT_EQ(plan[3].murk, &draws[0]);
+  EXPECT_EQ(plan[2].fog_index(), 8u);
+  EXPECT_EQ(plan[3].fog_index(), 4u);
+  EXPECT_EQ(plan[5].fog_index(), 0u);
   EXPECT_TRUE(plan[4].skip);
   EXPECT_EQ(plan[5].draw, &draws[6]);
   EXPECT_FALSE(plan[5].skip);
   EXPECT_TRUE(plan[6].skip);
+}
+
+TEST(Water, TwilightMurkUsesFlatRampAndPreservesClearWater) {
+  using namespace d3d9;
+  const std::array<size_t, 3> ends{2, 4, 6};
+  std::array<uint8_t, 6> levels{255, 255, 204, 204, 136, 136};
+  Draw murk;
+  murk.waterColor = 0x14ff9b6c;
+  WaterSurface surface{nullptr, &murk};
+  EXPECT_EQ(surface.display_tint(25), 0u);
+  murk.waterTintAlpha = murk_ramp_alpha(levels, ends, 20, 189);
+  EXPECT_EQ(murk.waterTintAlpha, 103u);
+  EXPECT_EQ(surface.display_tint(25), 0x52ff9b6cu);
+  EXPECT_EQ(surface.display_tint(300), surface.display_tint(25));
+  EXPECT_EQ(surface.display_tint(0) >> 24, 0u);
+  EXPECT_EQ(murk_ramp_alpha(levels, ends, 255, 189), 189);
+  EXPECT_EQ(murk_ramp_alpha(std::span(levels).first(5), ends, 20, 189), 0);
+  levels[5] = 119;
+  EXPECT_EQ(murk_ramp_alpha(levels, ends, 20, 189), 0);
+  levels[4] = levels[5] = 221;
+  EXPECT_EQ(murk_ramp_alpha(levels, ends, 20, 189), 0);
 }
 
 TEST(Water, RippleSizeKeepsScrollAndProjection) {
