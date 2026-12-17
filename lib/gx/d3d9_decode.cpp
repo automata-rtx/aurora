@@ -992,6 +992,39 @@ bool build_indices(std::vector<u16>& result, GXPrimitive prim, u16 count, Bytes 
 }
 } // namespace
 
+bool is_twilight_room_color(const d3d9::Draw& draw, const GXState& state) noexcept {
+  const auto& test = state.alphaCompare;
+  if (!draw.perspective || draw.sky || draw.waterGroup || draw.waterLayer != AURORA_WATER_NONE ||
+      draw.water != d3d9::WaterRole::None || draw.terrainOverlay || draw.palette || draw.secondary || draw.tint ||
+      !draw.base.texture || !draw.colorWrite || !draw.depthTest || !draw.depthWrite || draw.blendMode != GX_BM_NONE ||
+      draw.alphaFunc != GX_ALWAYS || test.comp0 != GX_ALWAYS || test.comp1 != GX_ALWAYS ||
+      (test.op != GX_AOP_OR && test.op != GX_AOP_AND) || state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE ||
+      state.vtxDesc[GX_VA_NRM] == GX_NONE || state.vtxDesc[GX_VA_CLR0] == GX_NONE || !state.numChans ||
+      state.colorChannelConfig[0].matSrc != GX_SRC_VTX || !state.colorChannelConfig[0].lightingEnabled ||
+      (state.numTevStages != 3 && state.numTevStages != 4)) {
+    return false;
+  }
+  // The shared outdoor recipe multiplies base RGB by lit vertex RGB, builds
+  // the cloud term in C2, then combines them at 4x. MA16 optionally adds
+  // a final alpha-weighted tint. Leave unrelated lit and masked surfaces alone.
+  const auto& base = state.tevStages[0];
+  const auto& cloud = state.tevStages[1];
+  const auto& mix = state.tevStages[2];
+  if ((base.channelId != GX_COLOR0A0 && base.channelId != GX_COLOR0) ||
+      base.tevSwapRas >= MaxTevSwap || state.tevSwapTable[base.tevSwapRas] ||
+      !plain_sample(state, base) || !plain_sample(state, cloud) ||
+      base.colorOp != TevOp{} || base.colorPass != ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO} ||
+      cloud.colorOp != TevOp{GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TEVREG2} ||
+      cloud.colorPass != ColorPass{GX_CC_ZERO, GX_CC_ONE, GX_CC_KONST, GX_CC_TEXC} ||
+      mix.colorOp != TevOp{GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4} ||
+      mix.colorPass != ColorPass{GX_CC_KONST, GX_CC_C2, GX_CC_CPREV, GX_CC_C0}) {
+    return false;
+  }
+  const auto& tint = state.tevStages[3];
+  return state.numTevStages == 3 ||
+         (tint.colorOp == TevOp{} && tint.colorPass == ColorPass{GX_CC_C1, GX_CC_CPREV, GX_CC_APREV, GX_CC_ZERO});
+}
+
 bool is_terrain_overlay(const d3d9::Draw& draw, const GXState& state) noexcept {
   const auto& test = state.alphaCompare;
   // MAT3 stores ALWAYS OR ALWAYS. J3DPEBlockXlu emits the equivalent AND.

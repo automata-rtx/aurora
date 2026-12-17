@@ -97,6 +97,7 @@ struct Draw {
   bool perspective{};
   uint32_t fogIndex{}; // Frame-local metadata, zero means no GX fog.
   bool sky{}, rasterAlphaOnly{}, terrainOverlay{};
+  bool authoredVertexColor{}; // matched room TEV; only use with the Remix vertex-color override
   WaterRole water{};
   uint64_t waterGroup{};
   AuroraWaterLayer waterLayer{};
@@ -114,6 +115,19 @@ struct Draw {
   std::optional<TextureTint> tint;
   std::optional<uint8_t> textureAlphaFactor; // independent of vertex colour and texture bytes
 };
+
+// Apply once before upload, only when Remix can preserve the resulting diffuse RGB.
+// Approximate the original 4x TEV stage with headroom for path-traced lighting.
+inline void apply_room_vertex_gain(Draw& draw) noexcept {
+  const auto gain = [](uint32_t c) {
+    c &= 255u;
+    return c >= 85u ? 255u : 3u * c;
+  };
+  for (auto& vertex : draw.vertices) {
+    const auto c = vertex.color;
+    vertex.color = (c & 0xff000000u) | (gain(c >> 16) << 16) | (gain(c >> 8) << 8) | gain(c);
+  }
+}
 
 bool initialize(SDL_Window* window, bool vsync) noexcept;
 bool active() noexcept;
@@ -133,6 +147,8 @@ void set_procedural_water(bool enabled) noexcept;
 void set_water_ripples(int strength, int size, int smoothing) noexcept;
 void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept;
 bool has_local_lights() noexcept;
+bool has_twilight_lights() noexcept;
+void set_twilight_light(unsigned slot, const AuroraTwilightLight& light) noexcept;
 void set_local_lights(const AuroraLocalLight* lights, unsigned count) noexcept;
 void set_bloom(const AuroraBloom& bloom) noexcept; // FIFO consumer
 void enqueue(Draw&& draw) noexcept; // FIFO consumer

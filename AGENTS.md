@@ -7,3 +7,4 @@ or `../../../../docs/KnowledgeIndex.md` in the matching umbrella checkout.
 Check GX command ordering, matrix lifetime and batching against both the game writer
 and the Remix consumer when they matter. Prefer reusable translation here and
 explicit game intent from the caller. Document exceptions where the evidence lives.
+For the paired runtime see [Twilight replay](docs/RemixTwilight.md).

@@ -10,6 +10,7 @@ struct GXState;
 
 // Call only for marked room geometry, after decoding and resolving textures.
 bool is_terrain_overlay(const d3d9::Draw& draw, const GXState& state) noexcept;
+bool is_twilight_room_color(const d3d9::Draw& draw, const GXState& state) noexcept;
 
 // Decode at FIFO consumption time. bind_texture resolves the base and optional stages together.
 // Index bytes are optional, unaligned native-endian u16s from GX_AURORA_DRAW_INDEXED.

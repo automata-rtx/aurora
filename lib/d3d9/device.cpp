@@ -33,6 +33,7 @@
 #include "../../tests/remix_light_test.hpp"
 #elif defined(AURORA_REMIX_SDK)
 #include "local_lights.hpp"
+#include "twilight_lights.hpp"
 #endif
 
 namespace aurora::d3d9 {
@@ -77,8 +78,9 @@ SetWaterV3 s_setWaterV3{};
 bool s_waterScattering{};
 DWORD s_waterDensity = 25;
 bool s_proceduralWater{};
-using SetStaticDecal = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DMATERIAL9*);
-SetStaticDecal s_setStaticDecal{};
+using MarkMaterial = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DMATERIAL9*);
+MarkMaterial s_setStaticDecal{};
+MarkMaterial s_setVertexColor{};
 using SetFog = HRESULT(WINAPI*)(IDirect3DDevice9*, const FogV1*);
 SetFog s_setFog{};
 using SetBloom = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD, DWORD, DWORD, float);
@@ -91,6 +93,7 @@ remixapi_Interface s_remix{}; // Published only after successful device registra
 RemixLightTest s_lightTest;
 #elif defined(AURORA_REMIX_SDK)
 LocalLights s_localLights;
+TwilightLights s_twilightLights;
 #endif
 ComPtr<IDirect3D9Ex> s_api;
 ComPtr<IDirect3DDevice9Ex> s_device;
@@ -149,7 +152,8 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
     s_setWater = reinterpret_cast<SetWater>(GetProcAddress(s_module, "DusklightWaterV1"));
     s_setWaterV2 = reinterpret_cast<SetWaterV2>(GetProcAddress(s_module, "DusklightWaterV2"));
     s_setWaterV3 = reinterpret_cast<SetWaterV3>(GetProcAddress(s_module, "DusklightWaterV3"));
-    s_setStaticDecal = reinterpret_cast<SetStaticDecal>(GetProcAddress(s_module, "DusklightStaticDecalV1"));
+    s_setStaticDecal = reinterpret_cast<MarkMaterial>(GetProcAddress(s_module, "DusklightStaticDecalV1"));
+    s_setVertexColor = reinterpret_cast<MarkMaterial>(GetProcAddress(s_module, "DusklightSetVertexColorV1"));
   }
   char path[32768]{};
   GetModuleFileNameA(s_module, path, sizeof(path));
@@ -810,9 +814,20 @@ bool has_local_lights() noexcept {
 #endif
 }
 
+bool has_twilight_lights() noexcept {
+  // This export and the private distant-light extension ship together in Twilight V1.
+  return s_setVertexColor && has_local_lights();
+}
+
 void set_local_lights(const AuroraLocalLight* lights, unsigned count) noexcept {
 #if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
   if (has_local_lights() && (lights || !count)) s_localLights.submit(lights, count);
+#endif
+}
+
+void set_twilight_light(unsigned slot, const AuroraTwilightLight& light) noexcept {
+#if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
+  if (has_twilight_lights()) s_twilightLights.submit(slot, light);
 #endif
 }
 
@@ -865,6 +880,8 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
   s_directionalLights = {};
 #ifdef AURORA_REMIX_LIGHT_TEST
   s_lightTest.begin(s_remix);
+#elif defined(AURORA_REMIX_SDK)
+  s_twilightLights.begin_frame();
 #endif
   return true;
 }
@@ -886,6 +903,11 @@ void replay() noexcept {
     const auto result = s_localLights.replay(s_remix);
     if (result != REMIXAPI_ERROR_CODE_SUCCESS && s_errors < 10) {
       Log.warn("Remix local light submission failed ({}), retrying", static_cast<uint32_t>(result));
+      ++s_errors;
+    }
+    const auto twilight = s_twilightLights.replay(s_remix);
+    if (twilight != REMIXAPI_ERROR_CODE_SUCCESS && s_errors < 10) {
+      Log.warn("Remix Twilight light submission failed ({}), retrying", static_cast<uint32_t>(twilight));
       ++s_errors;
     }
   }
@@ -949,7 +971,7 @@ void replay() noexcept {
   const auto surfaces = has_water_materials() ? water_surfaces(s_draws) : std::vector<WaterSurface>{};
   auto nextSurface = surfaces.begin();
   uint32_t currentFog = 0;
-  for (const auto& draw : s_draws) {
+  for (auto& draw : s_draws) {
     const auto* surface = nextSurface != surfaces.end() && nextSurface->draw == &draw ? &*nextSurface++ : nullptr;
     if (surface && surface->skip) continue;
     const auto count = draw.vertex_count();
@@ -982,6 +1004,9 @@ void replay() noexcept {
     }
     const bool decal = draw.terrainOverlay && !bound && s_setStaticDecal &&
                        check(s_setStaticDecal(d, &previous), "DusklightStaticDecalV1");
+    const bool authored = draw.authoredVertexColor && !bound && !draw.terrainOverlay && s_setVertexColor &&
+                          check(s_setVertexColor(d, &previous), "DusklightSetVertexColorV1");
+    if (authored) apply_room_vertex_gain(draw);
     if (blending != bool(draw.palette)) set_blending(bool(draw.palette));
     transform(D3DTS_VIEW, draw.perspective ? view : identity);
     transform(D3DTS_PROJECTION, to_d3d(projection));
@@ -1016,7 +1041,7 @@ void replay() noexcept {
         submit(draw.vertices.data(), sizeof(Vertex), static_cast<UINT>(count), 0, indexCount);
       }
     }
-    if (bound || decal) check(d->SetMaterial(&previous), "Restore draw material");
+    if (bound || decal || authored) check(d->SetMaterial(&previous), "Restore draw material");
     if (bound) {
       d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
     }
@@ -1071,6 +1096,10 @@ void shutdown() noexcept {
   s_lightTest.shutdown(s_remix);
 #elif defined(AURORA_REMIX_SDK)
   const auto lightResult = s_localLights.shutdown(s_remix);
+  const auto twilightResult = s_twilightLights.shutdown(s_remix);
+  if (twilightResult != REMIXAPI_ERROR_CODE_SUCCESS) {
+    Log.warn("Remix Twilight light cleanup failed ({})", static_cast<uint32_t>(twilightResult));
+  }
   if (lightResult != REMIXAPI_ERROR_CODE_SUCCESS) {
     Log.warn("Remix local light cleanup failed ({})", static_cast<uint32_t>(lightResult));
   }

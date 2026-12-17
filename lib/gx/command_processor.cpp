@@ -499,6 +499,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
 static u64 waterGroup{};
 static AuroraWaterLayer waterLayer{};
 static bool terrainCandidate{};
+static bool twilightRoom{};
 static bool wallActive{}, wallValid{};
 static std::vector<d3d9::Draw> wallDraws;
 
@@ -562,6 +563,7 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
     }
   }
   draw.terrainOverlay = terrainCandidate && is_terrain_overlay(draw, g_gxState);
+  draw.authoredVertexColor = twilightRoom && !terrainCandidate && is_twilight_room_color(draw, g_gxState);
   d3d9::capture_fog(draw, g_gxState, gfx::get_render_target_size().x);
   if (wallActive) {
     // Reject the entire group when a neighbour is unavailable or unsafe.
@@ -826,6 +828,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
 #if defined(AURORA_D3D9)
     terrainCandidate = enabled;
+#endif
+  } else if (subCmd == GX_AURORA_TWILIGHT_ROOM) {
+    [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
+#if defined(AURORA_D3D9)
+    twilightRoom = enabled;
 #endif
   } else if (subCmd == GX_AURORA_WATER_GROUP) {
     [[maybe_unused]] const auto group = reader.read<u64>();

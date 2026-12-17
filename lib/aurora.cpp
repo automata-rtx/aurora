@@ -589,6 +589,14 @@ int aurora_d3d9_has_local_lights(void) {
   return aurora::d3d9::has_local_lights();
 }
 
+int aurora_d3d9_has_twilight_lights(void) {
+  return aurora::d3d9::has_twilight_lights();
+}
+
+void aurora_d3d9_set_twilight_light(unsigned slot, const AuroraTwilightLight* light) {
+  if (light) aurora::d3d9::set_twilight_light(slot, *light);
+}
+
 void aurora_d3d9_set_local_lights(const AuroraLocalLight* lights, unsigned count) {
   aurora::d3d9::set_local_lights(lights, count);
 }
@@ -600,6 +608,8 @@ void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z,
 }
 #else
 int aurora_d3d9_has_local_lights(void) { return 0; }
+int aurora_d3d9_has_twilight_lights(void) { return 0; }
+void aurora_d3d9_set_twilight_light(unsigned, const AuroraTwilightLight*) {}
 void aurora_d3d9_set_local_lights(const AuroraLocalLight*, unsigned) {}
 void aurora_d3d9_set_directional_light(unsigned, float, float, float, float, float, float) {}
 #endif

@@ -29,6 +29,10 @@ void aurora_d3d9_terrain_overlay(int enabled);
 #define GX_AURORA_WALL_GROUP 0x003E
 void aurora_d3d9_wall_group(int enabled);
 
+// Scope authored Twilight vertex colour to the following room shape.
+#define GX_AURORA_TWILIGHT_ROOM 0x0043
+void aurora_d3d9_twilight_room(int enabled);
+
 // Optional fog trace only. Labels are copied into the FIFO and never used for classification.
 #define GX_AURORA_FOG_LABEL 0x0042
 int aurora_d3d9_fog_trace_enabled(void);
@@ -69,6 +73,20 @@ void aurora_d3d9_set_water_waves(int tuned, int wavelength_cm);
 // Slots 0 and 1 are independent. Omit a slot to clear it next replay.
 // Native raster lighting stays disabled.
 void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b);
+
+// One retained light per GX room palette slot. Omit a slot to retire it on replay.
+#define AURORA_TWILIGHT_LIGHTS 6
+// Direction of travel and linear radiance use world space and SDK units.
+// A positive attenuation radius selects a positional source for surface lighting.
+// A zero visibility distance preserves normal distant shadow rays.
+typedef struct AuroraTwilightLight {
+  float direction[3], radiance[3], diameterDegrees;
+  float position[3], attenuationRadius, visibilityDistance;
+  // Positive spotRadius selects a standard SDK sphere with cone shaping.
+  float spotRadius, cutoffDegrees, coneSoftness;
+} AuroraTwilightLight;
+int aurora_d3d9_has_twilight_lights(void);
+void aurora_d3d9_set_twilight_light(unsigned slot, const AuroraTwilightLight* light);
 
 // Window thread, before replay. One complete snapshot of retained sphere lights.
 // Positions and radii are in world units. RGB is linear emitted radiance.

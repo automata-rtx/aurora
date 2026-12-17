@@ -842,6 +842,68 @@ TEST_F(D3D9Decode, DestinationMultiplyUsesCompareFloorOnlyForMatchingMaterial) {
   EXPECT_FALSE(draw.tint);
 }
 
+TEST_F(D3D9Decode, TwilightRoomColorRequiresOpaqueLitVertexCloudRecipe) {
+  set(GX_VA_NRM, GX_DIRECT, GX_NRM_XYZ, GX_S8, 6);
+  set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
+  state.projType = GX_PERSPECTIVE;
+  state.depthCompare = state.depthUpdate = state.colorUpdate = true;
+  state.blendMode = GX_BM_NONE;
+  state.alphaCompare = {GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0};
+  state.numChans = 1;
+  state.colorChannelConfig[0].lightingEnabled = true;
+  state.colorChannelConfig[0].matSrc = GX_SRC_VTX;
+  state.colorChannelConfig[GX_ALPHA0].matSrc = GX_SRC_VTX;
+  state.numTevStages = 3;
+  auto& base = state.tevStages[0];
+  base.texMapId = GX_TEXMAP0;
+  base.texCoordId = GX_TEXCOORD0;
+  base.channelId = GX_COLOR0A0;
+  base.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO};
+  base.alphaPass = {GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO};
+  auto& cloud = state.tevStages[1];
+  cloud.texMapId = GX_TEXMAP1;
+  cloud.texCoordId = GX_TEXCOORD1;
+  cloud.colorPass = {GX_CC_ZERO, GX_CC_ONE, GX_CC_KONST, GX_CC_TEXC};
+  cloud.colorOp.outReg = GX_TEVREG2;
+  auto& mix = state.tevStages[2];
+  mix.colorPass = {GX_CC_KONST, GX_CC_C2, GX_CC_CPREV, GX_CC_C0};
+  mix.colorOp.scale = GX_CS_SCALE_4;
+  ASSERT_TRUE(decode({0, 0, 0, 0, 64, 0, 84, 85, 120,
+                      1, 0, 0, 0, 64, 1, 86, 255, 0,
+                      0, 1, 0, 0, 64, 50, 2, 3, 255}));
+  draw.base.texture = std::make_shared<d3d9::Texture>();
+  ASSERT_TRUE(is_twilight_room_color(draw, state));
+  state.numTevStages = 4;
+  EXPECT_FALSE(is_twilight_room_color(draw, state));
+  state.tevStages[3].colorPass = {GX_CC_C1, GX_CC_CPREV, GX_CC_APREV, GX_CC_ZERO};
+  ASSERT_TRUE(is_twilight_room_color(draw, state));
+  const auto reject = [&](auto& field, auto value) {
+    const auto saved = field;
+    field = value;
+    EXPECT_FALSE(is_twilight_room_color(draw, state));
+    field = saved;
+  };
+  reject(draw.perspective, false);
+  reject(draw.sky, true);
+  reject(draw.terrainOverlay, true);
+  reject(draw.waterLayer, AURORA_WATER_SURFACE);
+  reject(draw.depthWrite, false);
+  reject(draw.blendMode, GX_BM_BLEND);
+  reject(state.alphaCompare.comp0, GX_GEQUAL);
+  reject(state.vtxDesc[GX_VA_PNMTXIDX], GX_DIRECT);
+  reject(state.vtxDesc[GX_VA_CLR0], GX_NONE);
+  reject(state.colorChannelConfig[0].matSrc, GX_SRC_REG);
+  reject(state.colorChannelConfig[0].lightingEnabled, false);
+  reject(base.colorPass.c, GX_CC_RASA);
+  reject(cloud.colorOp.outReg, GX_TEVPREV);
+  reject(mix.colorOp.scale, GX_CS_SCALE_1);
+  EXPECT_EQ(draw.vertices[0].color, 0x78005455u);
+  d3d9::apply_room_vertex_gain(draw);
+  EXPECT_EQ(draw.vertices[0].color, 0x7800fcffu);
+  EXPECT_EQ(draw.vertices[1].color, 0x0003ffffu);
+  EXPECT_EQ(draw.vertices[2].color, 0xff960609u);
+}
+
 TEST_F(D3D9Decode, TerrainOverlayRequiresBlendedTexturedWorldGeometryAndReferencedAlpha) {
   set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
   state.projType = GX_PERSPECTIVE;

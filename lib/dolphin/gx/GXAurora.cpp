@@ -105,6 +105,11 @@ void aurora_d3d9_wall_group(int enabled) {
   GX_WRITE_U8(enabled != 0);
 }
 
+void aurora_d3d9_twilight_room(int enabled) {
+  GX_WRITE_AURORA(GX_AURORA_TWILIGHT_ROOM);
+  GX_WRITE_U8(enabled != 0);
+}
+
 void aurora_d3d9_fog_label(const char* name) {
   GX_WRITE_AURORA(GX_AURORA_FOG_LABEL);
   GXWriteString(name ? name : "");
