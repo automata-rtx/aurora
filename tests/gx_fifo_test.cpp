@@ -7,6 +7,7 @@
 #include "gx_test_common.hpp"
 #include "__gx.h"
 
+#include <aurora/d3d9.h>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -2607,6 +2608,24 @@ TEST_F(GXFifoTest, Viewport_DecodesLogicalViewportState) {
   EXPECT_FLOAT_EQ(g_gxState.renderViewport.top, 20.0f);
   EXPECT_FLOAT_EQ(g_gxState.renderViewport.width, 640.0f);
   EXPECT_FLOAT_EQ(g_gxState.renderViewport.height, 480.0f);
+}
+
+TEST_F(GXFifoTest, Bloom_SnapshotsValuesAndPreservesNextCommand) {
+  AuroraBloom bloom{AURORA_BLOOM_CLASSIC, 40, 70, 135, 0, 1, 0xcfb138d2, 0xffffff60, 0.5f};
+  aurora_d3d9_set_bloom(&bloom);
+  bloom = {};
+  GXSetViewportRender(100.f, 50.f, 1280.f, 720.f, 0.f, 1.f);
+  const auto bytes = capture_fifo();
+  const std::array<u8, 21> expected{
+      GX_AURORA, 0, GX_AURORA_BLOOM, 2, 40, 70, 135, 0, 1,
+      0xcf, 0xb1, 0x38, 0xd2, 0xff, 0xff, 0xff, 0x60, 0x3f, 0, 0, 0};
+  ASSERT_GT(bytes.size(), expected.size());
+  EXPECT_TRUE(std::equal(expected.begin(), expected.end(), bytes.begin()));
+
+  // The FIFO test backend has no Remix device. It must still consume the payload.
+  reset_gx_state();
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.renderViewport.width, 1280.f);
 }
 
 TEST_F(GXFifoTest, ViewportRender_EncodesAuroraOverride) {

@@ -28,6 +28,22 @@ void aurora_d3d9_terrain_overlay(int enabled);
 #define GX_AURORA_WALL_GROUP 0x003E
 void aurora_d3d9_wall_group(int enabled);
 
+// One resolved snapshot per GX frame. Omission releases control to Remix.
+#define GX_AURORA_BLOOM 0x003F
+enum AuroraBloomMode {
+  AURORA_BLOOM_UNSET = 0,
+  AURORA_BLOOM_OFF = 1,
+  AURORA_BLOOM_CLASSIC = 2,
+  AURORA_BLOOM_DUSK = 3
+};
+typedef struct AuroraBloom {
+  enum AuroraBloomMode mode;
+  unsigned char threshold, size, density, soft, glowEnabled;
+  unsigned blendRGBA, monoRGBA; // 0xRRGGBBAA, independent mono even without glow
+  float multiplier; // 0..1, controls reconstruction, distinct from Off
+} AuroraBloom;
+void aurora_d3d9_set_bloom(const AuroraBloom* bloom);
+
 // Window thread. Percentages relative to the original ripple conversion (100, 100, 0).
 int aurora_d3d9_has_water_materials(void);
 void aurora_d3d9_set_water_ripples(int strength, int size, int smoothing);

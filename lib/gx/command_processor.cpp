@@ -784,6 +784,14 @@ void handle_aurora(ByteReader& reader) noexcept {
 #if defined(AURORA_D3D9)
     if (d3d9::active()) d3d9::set_sky(enabled);
 #endif
+  } else if (subCmd == GX_AURORA_BLOOM) {
+    [[maybe_unused]] const AuroraBloom bloom{
+        static_cast<AuroraBloomMode>(reader.read<u8>()),
+        reader.read<u8>(), reader.read<u8>(), reader.read<u8>(), reader.read<u8>(), reader.read<u8>(),
+        reader.read<u32>(), reader.read<u32>(), reader.read<f32>()};
+#if defined(AURORA_D3D9)
+    if (d3d9::active()) d3d9::set_bloom(bloom);
+#endif
   } else if (subCmd == GX_AURORA_WALL_GROUP) {
     [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
 #if defined(AURORA_D3D9)

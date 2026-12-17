@@ -102,6 +102,19 @@ void aurora_d3d9_wall_group(int enabled) {
   GX_WRITE_U8(enabled != 0);
 }
 
+void aurora_d3d9_set_bloom(const AuroraBloom* bloom) {
+  GX_WRITE_AURORA(GX_AURORA_BLOOM);
+  GX_WRITE_U8(bloom->mode);
+  GX_WRITE_U8(bloom->threshold);
+  GX_WRITE_U8(bloom->size);
+  GX_WRITE_U8(bloom->density);
+  GX_WRITE_U8(bloom->soft);
+  GX_WRITE_U8(bloom->glowEnabled);
+  GX_WRITE_U32(bloom->blendRGBA);
+  GX_WRITE_U32(bloom->monoRGBA);
+  GX_WRITE_F32(bloom->multiplier);
+}
+
 void aurora_d3d9_water_group(const void* instance, AuroraWaterLayer layer) {
   GX_WRITE_AURORA(GX_AURORA_WATER_GROUP);
   GX_WRITE_U64(reinterpret_cast<u64>(instance));

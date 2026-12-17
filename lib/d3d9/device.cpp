@@ -78,6 +78,9 @@ DWORD s_waterDensity = 25;
 bool s_proceduralWater{};
 using SetStaticDecal = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DMATERIAL9*);
 SetStaticDecal s_setStaticDecal{};
+using SetBloom = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD, DWORD, DWORD, float);
+SetBloom s_setBloom{};
+AuroraBloom s_bloom{};
 #ifdef AURORA_REMIX_SDK
 remixapi_Interface s_remix{}; // Published only after successful device registration.
 #endif
@@ -185,6 +188,8 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
     const auto result = sdk.dxvk_RegisterD3D9Device(s_device.Get());
     if (result == REMIXAPI_ERROR_CODE_SUCCESS) {
       s_remix = sdk;
+      // The bloom export enqueues work on the registered device's command stream.
+      s_setBloom = reinterpret_cast<SetBloom>(GetProcAddress(s_module, "DusklightBloomV1"));
       Log.info("Registered D3D9Ex device with Remix SDK {}.{}.{}", REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR,
                REMIXAPI_VERSION_PATCH);
     } else {
@@ -814,6 +819,7 @@ void set_directional_light(unsigned slot, float x, float y, float z, float r, fl
   light.Direction = {x, y, z};
   light.Diffuse = {r, g, b, 1.f};
 }
+void set_bloom(const AuroraBloom& bloom) noexcept { s_bloom = bloom; }
 void enqueue(Draw&& draw) noexcept { s_draws.emplace_back(std::move(draw)); }
 bool offscreen() noexcept { return s_offscreen; }
 bool sky() noexcept { return s_sky; }
@@ -848,6 +854,7 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
   }
   s_inScene = true;
   s_sky = false;
+  s_bloom = {};
   s_directionalLights = {};
 #ifdef AURORA_REMIX_LIGHT_TEST
   s_lightTest.begin(s_remix);
@@ -856,6 +863,14 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
 }
 
 void replay() noexcept {
+  // The game resolves bloom late in the GX stream. Replay has the entire frame
+  // here, before any D3D draw can trigger Remix injection. Send UNSET on gaps.
+  if (s_inScene && s_setBloom) {
+    const DWORD params = s_bloom.threshold | (DWORD(s_bloom.size) << 8) | (DWORD(s_bloom.density) << 16) |
+                         (DWORD(s_bloom.soft != 0) << 24) | (DWORD(s_bloom.glowEnabled != 0) << 25);
+    check(s_setBloom(s_device.Get(), s_bloom.mode, params, s_bloom.blendRGBA, s_bloom.monoRGBA, s_bloom.multiplier),
+          "DusklightBloomV1");
+  }
 #ifndef AURORA_REMIX_LIGHT_TEST
 #ifdef AURORA_REMIX_SDK
   if (s_inScene) {
@@ -1053,6 +1068,8 @@ void shutdown() noexcept {
 #endif
   s_device.Reset();
   s_api.Reset();
+  s_setBloom = nullptr;
+  s_bloom = {};
   // Explicit unload can hang after Remix device destruction, even without SDK registration.
   // Retain one module reference until process exit and reuse it on recreation.
   if (s_module && !s_initializeRemix) {

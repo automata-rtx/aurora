@@ -132,6 +132,7 @@ void set_water_ripples(int strength, int size, int smoothing) noexcept;
 void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept;
 bool has_local_lights() noexcept;
 void set_local_lights(const AuroraLocalLight* lights, unsigned count) noexcept;
+void set_bloom(const AuroraBloom& bloom) noexcept; // FIFO consumer
 void enqueue(Draw&& draw) noexcept; // FIFO consumer
 void replay() noexcept; // after FIFO drain
 IDirect3DDevice9Ex* device() noexcept;
