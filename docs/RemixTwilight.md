@@ -2,6 +2,8 @@
 
 The [game and runtime guide](https://github.com/automata-rtx/Dusklight-RTX/blob/main/docs/rendering/Twilight.md) owns the visual targets. Aurora owns the draw state and SDK lifetimes.
 
+* The sky FIFO bracket carries active Twilight independently of sky geometry. `SkyFrame` retains the mode past the end marker. Only marked colour draws eligible for far-depth signalling count. Submit the optional `DusklightTwilightSkyV1` state before replay, including empty Twilight frames, and clear it at frame start. The one-byte FIFO values (end, normal, Twilight) differ from the runtime modes (normal, Twilight with sky, Twilight empty).
+
 * [TwilightLights](../lib/d3d9/twilight_lights.hpp) clears six independent submission slots at frame start, adds or updates retained handles at replay, removes omitted slots and retires handles before SDK shutdown. A same-device reset preserves ownership. Camera fill travels with the actor sphere list.
 * Use standard SDK sphere shaping for positive spot radii. The cone angle is a cutoff from the axis. Distant lights use full angular diameter, with optional positional falloff and limited surface visibility. The private extension only follows a distant light. Support shape changes on an existing slot and remove omitted slots even on empty frames.
 * Keep the trailing `TwilightLightExt` layout in sync with the receiver. Require a registered SDK and the paired `DusklightSetVertexColorV1` export before sending extended lights. System D3D9 and older DLLs need no special configuration.

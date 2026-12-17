@@ -585,6 +585,10 @@ void aurora_d3d9_set_water_ripples(int strength, int size, int smoothing) {
 }
 
 #ifdef AURORA_D3D9
+int aurora_d3d9_has_sky_probe(void) {
+  return aurora::d3d9::has_sky_probe();
+}
+
 int aurora_d3d9_has_local_lights(void) {
   return aurora::d3d9::has_local_lights();
 }
@@ -607,6 +611,7 @@ void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z,
   }
 }
 #else
+int aurora_d3d9_has_sky_probe(void) { return 0; }
 int aurora_d3d9_has_local_lights(void) { return 0; }
 int aurora_d3d9_has_twilight_lights(void) { return 0; }
 void aurora_d3d9_set_twilight_light(unsigned, const AuroraTwilightLight*) {}

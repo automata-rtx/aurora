@@ -60,7 +60,9 @@ struct CachedTexture {
 // before the window thread touches it. Only the window thread touches COM resources.
 std::vector<Draw> s_draws;
 bool s_offscreen{};
-bool s_sky{};
+SkyFrame s_sky{};
+using SetTwilightSky = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD);
+SetTwilightSky s_setTwilightSky{};
 struct SkyBuffers {
   ComPtr<IDirect3DVertexBuffer9> vertices;
   ComPtr<IDirect3DIndexBuffer9> indices;
@@ -195,7 +197,8 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
     const auto result = sdk.dxvk_RegisterD3D9Device(s_device.Get());
     if (result == REMIXAPI_ERROR_CODE_SUCCESS) {
       s_remix = sdk;
-      // The bloom export enqueues work on the registered device's command stream.
+      // The optional frame exports enqueue work on the registered device's command stream.
+      s_setTwilightSky = reinterpret_cast<SetTwilightSky>(GetProcAddress(s_module, "DusklightTwilightSkyV1"));
       s_setBloom = reinterpret_cast<SetBloom>(GetProcAddress(s_module, "DusklightBloomV1"));
       s_setFog = reinterpret_cast<SetFog>(GetProcAddress(s_module, "DusklightFogV1"));
       Log.info("Registered D3D9Ex device with Remix SDK {}.{}.{}", REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR,
@@ -285,6 +288,10 @@ void transform(D3DTRANSFORMSTATETYPE slot, const DirectX::XMMATRIX& matrix) noex
   s_device->SetTransform(slot, &d3d);
 }
 
+bool sky_color(const Draw& draw) noexcept {
+  return draw.sky && draw.colorWrite && (!draw.depthTest || (!draw.depthWrite && draw.depthFunc == GX_LEQUAL));
+}
+
 bool set_viewport(const Draw& draw, Matrix& projection) noexcept {
   const auto width = s_params.BackBufferWidth;
   const auto height = s_params.BackBufferHeight;
@@ -309,8 +316,7 @@ bool set_viewport(const Draw& draw, Matrix& projection) noexcept {
       x, y, right - x, bottom - y, std::clamp(draw.minZ, 0.f, 1.f), std::clamp(draw.maxZ, 0.f, 1.f)};
   // Signal a far backdrop before Remix prepares raster state, including
   // untextured layers. Preserve native depth and all occlusion writers.
-  if (s_initializeRemix && draw.sky && draw.colorWrite &&
-      (!draw.depthTest || (!draw.depthWrite && draw.depthFunc == GX_LEQUAL))) {
+  if (s_initializeRemix && sky_color(draw)) {
     viewport.MinZ = viewport.MaxZ = 1.f;
   }
   // GX viewports may extend beyond the target. Preserve their scale and offset when
@@ -841,10 +847,14 @@ void set_directional_light(unsigned slot, float x, float y, float z, float r, fl
   light.Diffuse = {r, g, b, 1.f};
 }
 void set_bloom(const AuroraBloom& bloom) noexcept { s_bloom = bloom; }
-void enqueue(Draw&& draw) noexcept { s_draws.emplace_back(std::move(draw)); }
+void enqueue(Draw&& draw) noexcept {
+  if (sky_color(draw) && !draw.indices.empty()) s_sky.recordColor();
+  s_draws.emplace_back(std::move(draw));
+}
 bool offscreen() noexcept { return s_offscreen; }
-bool sky() noexcept { return s_sky; }
-void set_sky(bool enabled) noexcept { s_sky = enabled; }
+bool sky() noexcept { return s_sky.inList; }
+bool has_sky_probe() noexcept { return active() && s_initializeRemix; }
+void set_sky(uint8_t list) noexcept { s_sky.select(list); }
 void set_offscreen(bool enabled) noexcept { s_offscreen = enabled; }
 
 bool begin_frame(uint32_t width, uint32_t height) noexcept {
@@ -875,7 +885,7 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
   }
   s_inScene = true;
   begin_fog_frame(s_setFog != nullptr);
-  s_sky = false;
+  s_sky = {};
   s_bloom = {};
   s_directionalLights = {};
 #ifdef AURORA_REMIX_LIGHT_TEST
@@ -888,6 +898,9 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
 
 void replay() noexcept {
   finish_fog_trace();
+  if (s_inScene && s_setTwilightSky) {
+    check(s_setTwilightSky(s_device.Get(), static_cast<DWORD>(s_sky.mode)), "DusklightTwilightSkyV1");
+  }
   if (s_inScene && s_setFog) check(s_setFog(s_device.Get(), nullptr), "Reset DusklightFogV1");
   // The game resolves bloom late in the GX stream. Replay has the entire frame
   // here, before any D3D draw can trigger Remix injection. Send UNSET on gaps.
@@ -1131,7 +1144,9 @@ void shutdown() noexcept {
   s_view = Identity;
   s_lightEnabled = {};
   s_proceduralWater = false;
-  s_sky = s_offscreen = s_inScene = s_reset = s_indexedBlend = false;
+  s_setTwilightSky = nullptr;
+  s_sky = {};
+  s_offscreen = s_inScene = s_reset = s_indexedBlend = false;
   s_errors = 0;
 }
 } // namespace aurora::d3d9

@@ -2610,6 +2610,23 @@ TEST_F(GXFifoTest, Viewport_DecodesLogicalViewportState) {
   EXPECT_FLOAT_EQ(g_gxState.renderViewport.height, 480.0f);
 }
 
+TEST_F(GXFifoTest, TwilightSkyListKeepsItsModeInTheFifo) {
+  aurora_d3d9_set_sky(AURORA_SKY_TWILIGHT);
+  aurora_d3d9_set_sky(AURORA_SKY_END);
+  aurora_d3d9_set_sky(AURORA_SKY_NORMAL);
+  aurora_d3d9_set_sky(AURORA_SKY_END);
+  GXSetViewportRender(100.f, 50.f, 1280.f, 720.f, 0.f, 1.f);
+  const auto bytes = capture_fifo();
+  const std::array<u8, 16> expected{
+      GX_AURORA, 0, GX_AURORA_SET_SKY, 2, GX_AURORA, 0, GX_AURORA_SET_SKY, 0,
+      GX_AURORA, 0, GX_AURORA_SET_SKY, 1, GX_AURORA, 0, GX_AURORA_SET_SKY, 0};
+  ASSERT_GT(bytes.size(), expected.size());
+  EXPECT_TRUE(std::equal(expected.begin(), expected.end(), bytes.begin()));
+  reset_gx_state();
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.renderViewport.width, 1280.f);
+}
+
 TEST_F(GXFifoTest, TwilightRoomBracketsShapeAndPreservesNextCommand) {
   aurora_d3d9_twilight_room(1);
   aurora_d3d9_wall_group(1);

@@ -157,7 +157,24 @@ IDirect3DDevice9Ex* device() noexcept;
 void end_frame() noexcept;
 bool offscreen() noexcept;
 bool sky() noexcept;
-void set_sky(bool enabled) noexcept;
+bool has_sky_probe() noexcept;
+void set_sky(uint8_t list) noexcept;
+
+// The list ends before D3D replay. Keep its frame state even if no colour was drawn.
+struct SkyFrame {
+  bool inList{};
+  enum class Mode : uint32_t { Normal, Twilight, TwilightEmpty } mode{};
+
+  void select(uint8_t list) noexcept {
+    inList = list != AURORA_SKY_END;
+    if (list == AURORA_SKY_NORMAL) mode = Mode::Normal;
+    if (list == AURORA_SKY_TWILIGHT && mode != Mode::Twilight) mode = Mode::TwilightEmpty;
+  }
+
+  void recordColor() noexcept {
+    if (inList && mode == Mode::TwilightEmpty) mode = Mode::Twilight;
+  }
+};
 void set_offscreen(bool enabled) noexcept;
 [[nodiscard]] bool bind_texture(Draw& draw, uint32_t map) noexcept;
 void trim_textures() noexcept;

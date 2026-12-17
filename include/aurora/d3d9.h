@@ -6,7 +6,9 @@ extern "C" {
 
 // Delimit the game's sky lists in FIFO order, including replayed display lists.
 #define GX_AURORA_SET_SKY 0x003B
-void aurora_d3d9_set_sky(int enabled);
+enum AuroraSkyList { AURORA_SKY_END, AURORA_SKY_NORMAL, AURORA_SKY_TWILIGHT };
+void aurora_d3d9_set_sky(enum AuroraSkyList list);
+int aurora_d3d9_has_sky_probe(void);
 
 // Optional association between surface and companion draws in one frame.
 // The opaque instance token is never dereferenced or used as a replacement key.

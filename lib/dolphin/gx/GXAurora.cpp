@@ -90,9 +90,9 @@ void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32
   GX_WRITE_F32(mClamp);
 }
 
-void aurora_d3d9_set_sky(int enabled) {
+void aurora_d3d9_set_sky(AuroraSkyList list) {
   GX_WRITE_AURORA(GX_AURORA_SET_SKY);
-  GX_WRITE_U8(enabled != 0);
+  GX_WRITE_U8(static_cast<u8>(list));
 }
 
 void aurora_d3d9_terrain_overlay(int enabled) {

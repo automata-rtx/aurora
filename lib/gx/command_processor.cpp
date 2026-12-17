@@ -801,9 +801,9 @@ void handle_aurora(ByteReader& reader) noexcept {
 #endif
     gfx::depth_peek::request_snapshot();
   } else if (subCmd == GX_AURORA_SET_SKY) {
-    [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
+    [[maybe_unused]] const auto list = reader.read<u8>();
 #if defined(AURORA_D3D9)
-    if (d3d9::active()) d3d9::set_sky(enabled);
+    if (d3d9::active()) d3d9::set_sky(list);
 #endif
   } else if (subCmd == GX_AURORA_FOG_LABEL) {
 #if defined(AURORA_D3D9)

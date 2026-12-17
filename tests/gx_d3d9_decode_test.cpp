@@ -11,6 +11,26 @@
 namespace aurora::gx {
 namespace {
 
+TEST(SkyFrame, DistinguishesEmptyTwilightFromNormalAndForgetsLastFrame) {
+  using Mode = d3d9::SkyFrame::Mode;
+  d3d9::SkyFrame frame{};
+  frame.select(AURORA_SKY_TWILIGHT);
+  frame.recordColor();
+  frame.select(AURORA_SKY_END);
+  EXPECT_FALSE(frame.inList);
+  EXPECT_EQ(frame.mode, Mode::Twilight);
+  frame = {};
+  frame.select(AURORA_SKY_TWILIGHT);
+  frame.select(AURORA_SKY_END);
+  frame.recordColor();
+  EXPECT_EQ(frame.mode, Mode::TwilightEmpty);
+  frame = {};
+  EXPECT_EQ(frame.mode, Mode::Normal);
+  frame.select(AURORA_SKY_NORMAL);
+  frame.recordColor();
+  EXPECT_EQ(frame.mode, Mode::Normal);
+}
+
 class D3D9Decode : public ::testing::Test {
 protected:
   GXState state{};
