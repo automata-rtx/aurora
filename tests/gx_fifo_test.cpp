@@ -2627,6 +2627,32 @@ TEST_F(GXFifoTest, TwilightSkyListKeepsItsModeInTheFifo) {
   EXPECT_FLOAT_EQ(g_gxState.renderViewport.width, 1280.f);
 }
 
+TEST_F(GXFifoTest, CharacterPoseCopiesFullPaletteAndClosesBeforeNextCommand) {
+  std::array<float, AURORA_BULBLIN_JOINTS * 12> matrices{};
+  matrices.front() = 1.2f;
+  matrices.back() = -322.5f;
+  const auto original = matrices;
+  aurora_d3d9_character_pose(0x12345678, 0, matrices.data());
+  matrices.fill(0.f);
+  aurora_d3d9_character_pose(0, 0, nullptr);
+  aurora_d3d9_character_pose(7, 3, matrices.data());
+  aurora_d3d9_character_pose(7, 4, matrices.data()); // Invalid slots also clear.
+  GXSetViewportRender(100.f, 50.f, 1280.f, 720.f, 0.f, 1.f);
+  const auto bytes = capture_fifo();
+  constexpr std::array<u8, 8> start{GX_AURORA, 0, GX_AURORA_CHARACTER_POSE, 1, 0x12, 0x34, 0x56, 0x78};
+  constexpr std::array<u8, 4> end{GX_AURORA, 0, GX_AURORA_CHARACTER_POSE, 0};
+  constexpr auto block = start.size() + sizeof(matrices) + end.size();
+  ASSERT_GT(bytes.size(), block * 2);
+  EXPECT_TRUE(std::equal(start.begin(), start.end(), bytes.begin()));
+  EXPECT_EQ(std::memcmp(bytes.data() + start.size(), original.data(), sizeof(original)), 0);
+  EXPECT_TRUE(std::equal(end.begin(), end.end(), bytes.begin() + block - end.size()));
+  EXPECT_EQ(bytes[block + 3], 4);
+  EXPECT_TRUE(std::equal(end.begin(), end.end(), bytes.begin() + 2 * block - end.size()));
+  reset_gx_state();
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.renderViewport.width, 1280.f);
+}
+
 TEST_F(GXFifoTest, SolidEmissionBracketsShapesAndPreservesNextCommand) {
   aurora_d3d9_emission(AURORA_EMISSION_SWITCH);
   aurora_d3d9_emission(AURORA_EMISSION_NONE);

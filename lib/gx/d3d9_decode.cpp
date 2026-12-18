@@ -1314,7 +1314,8 @@ bool is_terrain_overlay(const d3d9::Draw& draw, const GXState& state) noexcept {
 }
 
 bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, GXPrimitive prim, GXVtxFmt fmt,
-                      u16 vertexCount, Bytes vertices, Bytes indices, bool indexedBlend, bool sky) noexcept {
+                      u16 vertexCount, Bytes vertices, Bytes indices, d3d9::BlendPalette indexedBlend,
+                      bool sky) noexcept {
   Layout layout;
   if (!vertexCount || state.numTevStages > MaxTevStages || !layout.build(state, fmt) ||
       vertices.size() != vertexCount * layout.stride) {
@@ -1367,7 +1368,7 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
   const bool mixed = used > 1;
   if (!mixed) {
     std::memcpy(draw.modelView.data(), &state.pnMtx[slot].pos, sizeof(Matrix));
-  } else if (indexedBlend && draw.perspective) {
+  } else if (indexedBlend != d3d9::BlendPalette::Disabled && draw.perspective) {
     draw.palette = std::make_unique<d3d9::MatrixPalette>();
     draw.palette->count = used;
     for (u32 pn = 0; pn < MaxPnMtx; ++pn) {
@@ -1450,7 +1451,7 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
       draw.vertices.push_back(base);
     }
   }
-  if (draw.palette && used > d3d9::BlendBatch::Capacity) {
+  if (draw.palette && indexedBlend == d3d9::BlendPalette::Split8 && used > d3d9::BlendBatch::Capacity) {
     split_palette(*draw.palette, draw.indices);
   }
   return true;

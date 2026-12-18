@@ -61,6 +61,23 @@ struct CachedTexture {
 // The FIFO consumer alone appends draws. Its drain barrier publishes the complete list
 // before the window thread touches it. Only the window thread touches COM resources.
 std::vector<Draw> s_draws;
+struct CharacterPose {
+  uint32_t actor, slot;
+  std::array<float, AURORA_BULBLIN_JOINTS * 12> matrices;
+};
+std::vector<CharacterPose> s_characterPoses;
+uint32_t s_characterPose{};
+using SetBulblin = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD, const float*);
+using BulblinEnabled = BOOL(WINAPI*)();
+SetBulblin s_setBulblin{};
+BulblinEnabled s_bulblinEnabled{};
+
+void clear_draws() noexcept {
+  s_draws.clear();
+  s_characterPoses.clear();
+  s_characterPose = 0;
+}
+
 ParticleMaskCache s_particleMasks;
 bool s_offscreen{};
 SkyFrame s_sky{};
@@ -108,7 +125,7 @@ ComPtr<IDirect3DDevice9Ex> s_device;
 std::unordered_map<const Texture*, CachedTexture> s_textures;
 D3DPRESENT_PARAMETERS s_params{};
 bool s_vsync{}, s_reset{}, s_inScene{};
-bool s_indexedBlend{};
+BlendPalette s_indexedBlend{};
 bool s_waterWrap{};
 Matrix s_view{Identity};
 std::array<D3DLIGHT9, 2> s_directionalLights{};
@@ -209,6 +226,9 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
       s_setTwilightSky = reinterpret_cast<SetTwilightSky>(GetProcAddress(s_module, "DusklightTwilightSkyV1"));
       s_setBloom = reinterpret_cast<SetBloom>(GetProcAddress(s_module, "DusklightBloomV1"));
       s_setFog = reinterpret_cast<SetFog>(GetProcAddress(s_module, "DusklightFogV1"));
+      s_bulblinEnabled = reinterpret_cast<BulblinEnabled>(GetProcAddress(s_module, "DusklightBulblinEnabledV1"));
+      if (s_bulblinEnabled)
+        s_setBulblin = reinterpret_cast<SetBulblin>(GetProcAddress(s_module, "DusklightBulblinV1"));
       Log.info("Registered D3D9Ex device with Remix SDK {}.{}.{}", REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR,
                REMIXAPI_VERSION_PATCH);
     } else {
@@ -220,10 +240,10 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
   D3DCAPS9 caps{};
   const bool haveCaps = SUCCEEDED(s_device->GetDeviceCaps(&caps));
   s_waterWrap = haveCaps && caps.MaxTextureBlendStages >= 6 && (caps.PrimitiveMiscCaps & D3DPMISCCAPS_TSSARGTEMP);
-  s_indexedBlend = remix && haveCaps &&
-                   caps.MaxVertexBlendMatrices >= 2 && caps.MaxVertexBlendMatrixIndex >= BlendBatch::Capacity - 1 &&
-                   (caps.DeclTypes & D3DDTCAPS_UBYTE4);
-  Log.info("Indexed GX matrix blending {}", s_indexedBlend);
+  const bool indexed = remix && haveCaps && caps.MaxVertexBlendMatrices >= 2 && (caps.DeclTypes & D3DDTCAPS_UBYTE4);
+  s_indexedBlend = indexed ? blend_palette_for_index(caps.MaxVertexBlendMatrixIndex) : BlendPalette::Disabled;
+  Log.info("Indexed GX matrix blending {}", s_indexedBlend == BlendPalette::Full10 ? "10 slots" :
+                                            s_indexedBlend == BlendPalette::Split8 ? "8 slots" : "disabled");
   s_api->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &adapter);
   Log.info("D3D9Ex fixed-function renderer on {} ({}x{}, vsync {})", adapter.Description, width, height, s_vsync);
   return true;
@@ -887,7 +907,7 @@ bool initialize(SDL_Window* window, bool vsync) noexcept {
 }
 
 bool active() noexcept { return s_device.Get() != nullptr; }
-bool indexed_blending() noexcept { return s_indexedBlend; }
+BlendPalette indexed_blending() noexcept { return s_indexedBlend; }
 IDirect3DDevice9Ex* device() noexcept { return s_device.Get(); }
 void set_vsync(bool vsync) noexcept { s_vsync = vsync; }
 void set_view(const Matrix& view) noexcept { s_view = view; }
@@ -978,7 +998,21 @@ void set_directional_light(unsigned slot, float x, float y, float z, float r, fl
   light.Diffuse = {r, g, b, 1.f};
 }
 void set_bloom(const AuroraBloom& bloom) noexcept { s_bloom = bloom; }
+bool has_character_pose() noexcept {
+  // Gate only the producer. Already queued scopes must always reach their matching clear.
+  return active() && s_setBulblin && s_bulblinEnabled && s_bulblinEnabled();
+}
+void set_character_pose(uint32_t actor, uint8_t slot, const void* matrixBytes) noexcept {
+  s_characterPose = 0;
+  if (!s_setBulblin || !matrixBytes || slot >= 4) return;
+  auto& pose = s_characterPoses.emplace_back();
+  pose.actor = actor;
+  pose.slot = slot;
+  std::memcpy(pose.matrices.data(), matrixBytes, sizeof(pose.matrices));
+  s_characterPose = static_cast<uint32_t>(s_characterPoses.size());
+}
 void enqueue(Draw&& draw) noexcept {
+  draw.characterPose = s_characterPose;
   if (sky_color(draw) && !draw.indices.empty()) s_sky.recordColor();
   s_draws.emplace_back(std::move(draw));
 }
@@ -1072,7 +1106,7 @@ void replay() noexcept {
   // next frame without repeating the same allocation for every use this frame.
   std::erase_if(s_textures, [](const auto& pair) { return !pair.second.image || pair.second.source.expired(); });
   if (!s_inScene || s_draws.empty()) {
-    s_draws.clear();
+    clear_draws();
     return;
   }
   auto* d = s_device.Get();
@@ -1118,6 +1152,11 @@ void replay() noexcept {
   const auto surfaces = has_water_materials() ? water_surfaces(s_draws) : std::vector<WaterSurface>{};
   auto nextSurface = surfaces.begin();
   uint32_t currentFog = 0;
+  uint32_t currentPose = 0;
+  const auto clearPose = [&] {
+    check(s_setBulblin(d, 0, 0, nullptr), "Clear DusklightBulblinV1");
+    currentPose = 0;
+  };
   for (auto& draw : s_draws) {
     const auto* surface = nextSurface != surfaces.end() && nextSurface->draw == &draw ? &*nextSurface++ : nullptr;
     if (surface && surface->skip) continue;
@@ -1139,6 +1178,19 @@ void replay() noexcept {
     D3DMATERIAL9 previous;
     bool bound = false;
     if (!set_material(draw, surface, previous, bound)) continue;
+    // Switch only at submitted material boundaries. Split GX primitives and
+    // eight-slot batches retain the same complete world-space pose.
+    if (draw.characterPose != currentPose) {
+      if (currentPose) clearPose();
+      if (draw.characterPose) {
+        const auto& pose = s_characterPoses[draw.characterPose - 1];
+        if (check(s_setBulblin(d, pose.actor, pose.slot, pose.matrices.data()), "DusklightBulblinV1")) {
+          currentPose = draw.characterPose;
+        } else {
+          clearPose();
+        }
+      }
+    }
     // Scope the runtime metadata to the actual draw order, including every split palette batch.
     // The merged shimmer draw owns the skipped murk layer's colour and atmospheric fog.
     const uint32_t fogIndex = bound ? surface->fog_index() : (draw.water == WaterRole::Murk ? 0 : draw.fogIndex);
@@ -1219,6 +1271,7 @@ void replay() noexcept {
       disable_stage(1);
     }
   }
+  if (currentPose) clearPose();
   if (currentFog) check(s_setFog(d, nullptr), "Clear DusklightFogV1");
   if (blending) set_blending(false);
   d->SetFVF(vertexFormat | D3DFVF_TEX1);
@@ -1226,7 +1279,7 @@ void replay() noexcept {
   d->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
   d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
   full_viewport();
-  s_draws.clear();
+  clear_draws();
 }
 
 void end_frame() noexcept {
@@ -1249,7 +1302,7 @@ void shutdown() noexcept {
   if (s_inScene) {
     s_device->EndScene();
   }
-  s_draws.clear();
+  clear_draws();
   s_particleMasks.clear();
   s_textures.clear();
   s_skyBuffers.clear();
@@ -1282,6 +1335,8 @@ void shutdown() noexcept {
   s_api.Reset();
   s_setBloom = nullptr;
   s_setFog = nullptr;
+  s_setBulblin = nullptr;
+  s_bulblinEnabled = nullptr;
   s_bloom = {};
   // Explicit unload can hang after Remix device destruction, even without SDK registration.
   // Retain one module reference until process exit and reuse it on recreation.
@@ -1294,7 +1349,8 @@ void shutdown() noexcept {
   s_proceduralWater = false;
   s_setTwilightSky = nullptr;
   s_sky = {};
-  s_offscreen = s_inScene = s_reset = s_indexedBlend = false;
+  s_offscreen = s_inScene = s_reset = false;
+  s_indexedBlend = BlendPalette::Disabled;
   s_errors = 0;
 }
 } // namespace aurora::d3d9

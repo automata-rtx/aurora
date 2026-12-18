@@ -45,8 +45,14 @@ struct BlendVertex {
   uint32_t color;
   float u, v, u1, v1;
 };
+enum class BlendPalette : uint8_t { Disabled, Split8, Full10 };
+
+// Older Remix devices report a maximum index of 8 but only upload slots
+// 0..7. Require an explicit index 9 or higher for all ten GX slots.
+constexpr BlendPalette blend_palette_for_index(unsigned maxIndex) noexcept {
+  return maxIndex >= 9 ? BlendPalette::Full10 : maxIndex >= 7 ? BlendPalette::Split8 : BlendPalette::Disabled;
+}
 struct BlendBatch {
-  // The general runtime's hardware raster path uploads slots 0..7.
   static constexpr unsigned Capacity = 8;
   std::array<uint8_t, Capacity> slots{};
   unsigned count{}, firstVertex{}, vertexCount{}, firstIndex{}, indexCount{};
@@ -114,6 +120,7 @@ struct Draw {
   Matrix modelView{Identity}, projection{Identity}; // projection already converted to forward [0,1] Z
   bool perspective{};
   uint32_t fogIndex{}; // Frame-local metadata, zero means no GX fog.
+  uint32_t characterPose{}; // Frame-local index shared by all fragments of a material.
   bool sky{}, rasterAlphaOnly{}, terrainOverlay{};
   bool rasterColorOnly{}; // texture supplies coverage only, preserve unlit vertex RGB
   bool authoredVertexColor{}; // matched room TEV; only use with the Remix vertex-color override
@@ -152,7 +159,7 @@ inline void apply_room_vertex_gain(Draw& draw) noexcept {
 
 bool initialize(SDL_Window* window, bool vsync) noexcept;
 bool active() noexcept;
-bool indexed_blending() noexcept;
+BlendPalette indexed_blending() noexcept;
 void shutdown() noexcept;
 void set_vsync(bool vsync) noexcept;
 bool begin_frame(uint32_t width, uint32_t height) noexcept;
@@ -172,6 +179,8 @@ bool has_twilight_lights() noexcept;
 void set_twilight_light(unsigned slot, const AuroraTwilightLight& light) noexcept;
 void set_local_lights(const AuroraLocalLight* lights, unsigned count) noexcept;
 void set_bloom(const AuroraBloom& bloom) noexcept; // FIFO consumer
+bool has_character_pose() noexcept;
+void set_character_pose(uint32_t actor, uint8_t slot, const void* matrixBytes) noexcept; // FIFO consumer
 void enqueue(Draw&& draw) noexcept; // FIFO consumer
 void replay() noexcept; // after FIFO drain
 IDirect3DDevice9Ex* device() noexcept;

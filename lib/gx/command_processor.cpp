@@ -842,6 +842,13 @@ void handle_aurora(ByteReader& reader) noexcept {
 #if defined(AURORA_D3D9)
     terrainRole = static_cast<AuroraTerrainRole>(role);
 #endif
+  } else if (subCmd == GX_AURORA_CHARACTER_POSE) {
+    const auto tag = reader.read<u8>();
+    [[maybe_unused]] const auto actor = tag ? reader.read<u32>() : 0u;
+    [[maybe_unused]] const auto* matrices = tag ? reader.take(AURORA_BULBLIN_JOINTS * 12 * sizeof(float)).data() : nullptr;
+#if defined(AURORA_D3D9)
+    if (d3d9::active()) d3d9::set_character_pose(actor, tag ? tag - 1 : 0, matrices);
+#endif
   } else if (subCmd == GX_AURORA_EMISSION) {
     [[maybe_unused]] const auto kind = reader.read<u8>();
 #if defined(AURORA_D3D9)

@@ -150,7 +150,7 @@ TEST_F(D3D9Decode, Fog_SnapshotsAndDeduplicatesOnlyEligibleDrawsWithinFrame) {
 TEST_F(D3D9Decode, SkyDomeAndHazeUseRegisterAndIndependentCoverage) {
   const std::vector<u8> triangle{0, 0, 1, 0, 0, 1};
   auto sky = [&](const std::vector<u8>& source) {
-    return decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, source, {}, false, true);
+    return decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, source, {}, d3d9::BlendPalette::Disabled, true);
   };
   state.numTevStages = 1;
   state.colorRegs[1] = {1, 0.5f, 0.25f, 0.5f};
@@ -185,7 +185,7 @@ TEST_F(D3D9Decode, SkyDomeAndHazeUseRegisterAndIndependentCoverage) {
 TEST_F(D3D9Decode, SkyCloudsKeepBothScrollsAndPalette) {
   const std::vector<u8> triangle{0, 0, 1, 0, 0, 1};
   auto sky = [&] {
-    return decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, triangle, {}, false, true);
+    return decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, triangle, {}, d3d9::BlendPalette::Disabled, true);
   };
   state.numTevStages = 3;
   auto& a = state.tevStages[0];
@@ -232,7 +232,7 @@ TEST_F(D3D9Decode, SkyCloudsKeepBothScrollsAndPalette) {
 TEST_F(D3D9Decode, SkyDiscUsesBothAlphaMasksAndLiveRegister) {
   const std::vector<u8> triangle{0, 0, 1, 0, 0, 1};
   auto sky = [&] {
-    return decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, triangle, {}, false, true);
+    return decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, triangle, {}, d3d9::BlendPalette::Disabled, true);
   };
   state.numTevStages = 3;
   for (u32 i = 0; i < 3; ++i) {
@@ -366,7 +366,7 @@ TEST_F(D3D9Decode, IndexedPaletteKeepsPositionsAcrossPoseAndSlotChanges) {
   state.vtxDesc[GX_VA_PNMTXIDX] = GX_DIRECT;
   state.pnMtx[9] = state.pnMtx[0];
   std::vector<u8> source{27, 1, 2, 0, 2, 3, 27, 0, 0};
-  auto run = [&] { return decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, source, {}, true); };
+  auto run = [&] { return decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, source, {}, d3d9::BlendPalette::Split8); };
   ASSERT_TRUE(run());
   ASSERT_TRUE(draw.palette);
   EXPECT_EQ(draw.palette->count, 2u);
@@ -393,6 +393,32 @@ TEST_F(D3D9Decode, IndexedPaletteKeepsPositionsAcrossPoseAndSlotChanges) {
   EXPECT_FALSE(run());
 }
 
+TEST_F(D3D9Decode, FullPaletteRetainsNineAndTenSlotsWithoutSplitting) {
+  using enum d3d9::BlendPalette;
+  EXPECT_EQ(d3d9::blend_palette_for_index(6), Disabled);
+  EXPECT_EQ(d3d9::blend_palette_for_index(7), Split8);
+  EXPECT_EQ(d3d9::blend_palette_for_index(8), Split8);
+  EXPECT_EQ(d3d9::blend_palette_for_index(9), Full10);
+  state.projType = GX_PERSPECTIVE;
+  state.vtxDesc[GX_VA_PNMTXIDX] = GX_DIRECT;
+  for (u8 slots = 9; slots <= 10; ++slots) {
+    std::vector<u8> source;
+    for (u8 i = 0; i < slots; ++i) {
+      source.insert(source.end(), {u8(3 * i), i, 0});
+      state.pnMtx[i].pos = {{1, 0, 0, float(i)}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    }
+    ASSERT_TRUE(decode_d3d9_draw(draw, map, state, GX_TRIANGLESTRIP, GX_VTXFMT2, slots, source, {}, Full10));
+    ASSERT_TRUE(draw.palette);
+    EXPECT_EQ(draw.palette->count, slots);
+    EXPECT_TRUE(draw.palette->batches.empty());
+    ASSERT_EQ(draw.palette->vertices.size(), slots);
+    for (u8 i = 0; i < slots; ++i) {
+      EXPECT_EQ(draw.palette->vertices[i].indices[0], i);
+      EXPECT_EQ(draw.palette->modelView[i][3], float(i));
+    }
+  }
+}
+
 TEST_F(D3D9Decode, TenSlotsSplitOnTriangleBoundariesWithLocalIndices) {
   state.projType = GX_PERSPECTIVE;
   state.vtxDesc[GX_VA_PNMTXIDX] = GX_DIRECT;
@@ -403,7 +429,7 @@ TEST_F(D3D9Decode, TenSlotsSplitOnTriangleBoundariesWithLocalIndices) {
   }
   const std::vector<u16> indices{0,1,2, 3,4,5, 6,7,0, 7,8,9, 9,7,0};
   const std::span<const u8> bytes{reinterpret_cast<const u8*>(indices.data()), indices.size() * sizeof(u16)};
-  ASSERT_TRUE(decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 10, source, bytes, true));
+  ASSERT_TRUE(decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 10, source, bytes, d3d9::BlendPalette::Split8));
   ASSERT_TRUE(draw.palette);
   const auto& p = *draw.palette;
   ASSERT_EQ(p.batches.size(), 2u);
@@ -1023,7 +1049,7 @@ TEST_F(D3D9Decode, AdditiveTextureUsesIndependentMapCoordinateAndFactor) {
   state.vtxDesc[GX_VA_PNMTXIDX] = GX_DIRECT;
   state.projType = GX_PERSPECTIVE;
   const std::vector<u8> mixed{0, 0, 0, 2, 3, 3, 1, 0, 0, 1, 0, 0, 1, 1, 0};
-  ASSERT_TRUE(decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, mixed, {}, true));
+  ASSERT_TRUE(decode_d3d9_draw(draw, map, state, GX_TRIANGLES, GX_VTXFMT2, 3, mixed, {}, d3d9::BlendPalette::Split8));
   ASSERT_TRUE(draw.secondary);
   ASSERT_TRUE(draw.palette);
   EXPECT_EQ(draw.palette->vertices.front().u1, 2.f);
@@ -1454,7 +1480,7 @@ TEST_F(D3D9Decode, TerrainOverlayRequiresBlendedTexturedWorldGeometryAndReferenc
   stage.channelId = GX_COLOR0A0;
   stage.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO};
   stage.alphaPass = {GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO};
-  // TuchiMichi in Field room 6 has just a 229–255 fade.
+  // TuchiMichi in Field room 6 has just a 229â€“255 fade.
   ASSERT_TRUE(decode({0, 0, 1, 2, 3, 229, 1, 0, 1, 2, 3, 255, 0, 1, 1, 2, 3, 255}));
   ASSERT_EQ(map, GX_TEXMAP0);
   EXPECT_FALSE(is_terrain_overlay(draw, state));

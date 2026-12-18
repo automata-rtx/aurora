@@ -50,6 +50,13 @@ enum AuroraEmission {
 };
 void aurora_d3d9_emission(enum AuroraEmission kind);
 
+// Bracket one ordinary Bulblin body material (eye, skin, suso, bow = 0..3).
+// Copy 26 row-major 3x4 world * inverse-bind matrices. Null ends the scope.
+#define GX_AURORA_CHARACTER_POSE 0x0045
+#define AURORA_BULBLIN_JOINTS 26
+int aurora_d3d9_has_character_pose(void);
+void aurora_d3d9_character_pose(unsigned actor, unsigned slot, const float* matrices);
+
 // Optional fog trace only. Labels are copied into the FIFO and never used for classification.
 #define GX_AURORA_FOG_LABEL 0x0042
 int aurora_d3d9_fog_trace_enabled(void);

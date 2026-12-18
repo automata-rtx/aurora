@@ -21,5 +21,5 @@ std::optional<u32> solid_emission_rgb(AuroraEmission kind, const d3d9::Draw& dra
 // Index bytes are optional, unaligned native-endian u16s from GX_AURORA_DRAW_INDEXED.
 bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, GXPrimitive prim, GXVtxFmt fmt,
                       u16 vertexCount, std::span<const u8> vertices, std::span<const u8> indices = {},
-                      bool indexedBlend = false, bool sky = false) noexcept;
+                      d3d9::BlendPalette indexedBlend = d3d9::BlendPalette::Disabled, bool sky = false) noexcept;
 } // namespace aurora::gx

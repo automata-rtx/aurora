@@ -114,6 +114,17 @@ void aurora_d3d9_emission(AuroraEmission kind) {
   GX_WRITE_U8(static_cast<u8>(kind));
 }
 
+void aurora_d3d9_character_pose(unsigned actor, unsigned slot, const float* matrices) {
+  GX_WRITE_AURORA(GX_AURORA_CHARACTER_POSE);
+  const bool begin = matrices && slot < 4;
+  GX_WRITE_U8(begin ? slot + 1 : 0);
+  if (begin) {
+    GX_WRITE_U32(actor);
+    // Opaque host-native block. The FIFO owns its copy before J3D can reuse the matrices.
+    GX_WRITE_DATA(matrices, AURORA_BULBLIN_JOINTS * 12 * sizeof(float));
+  }
+}
+
 void aurora_d3d9_twilight_room(int enabled) {
   GX_WRITE_AURORA(GX_AURORA_TWILIGHT_ROOM);
   GX_WRITE_U8(enabled != 0);
