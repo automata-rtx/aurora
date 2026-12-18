@@ -547,6 +547,59 @@ bool unit_add(const TevStage& stage) {
          simple_add(stage.alphaOp) && stage.alphaOp.scale == GX_CS_SCALE_1;
 }
 
+// Outdoor ground combines TEX0 * RASA + TEX2 * (1 - RASA) in PREV.
+// TEX1 only supplies a moving cloud shadow in C2. Leave that and the
+// subsequent lighting out of the albedo passed to the path tracer.
+bool ground_blend(d3d9::Draw& draw, const GXState& state, const Layout& layout,
+                  const TexGen& baseGen, TexGen& secondGen) {
+  const auto& test = state.alphaCompare;
+  if (!draw.perspective || draw.sky || !draw.colorWrite || !draw.depthWrite || draw.depthFunc != GX_LEQUAL ||
+      draw.blendMode != GX_BM_NONE || draw.cull != GX_CULL_BACK || draw.alphaFunc != GX_ALWAYS ||
+      test.comp0 != GX_ALWAYS || test.comp1 != GX_ALWAYS || (test.op != GX_AOP_OR && test.op != GX_AOP_AND) ||
+      !state.numChans || state.colorChannelConfig[GX_ALPHA0].matSrc != GX_SRC_VTX ||
+      state.colorChannelConfig[GX_ALPHA0].lightingEnabled ||
+      state.vtxDesc[GX_VA_CLR0] == GX_NONE || state.vtxDesc[GX_VA_NRM] == GX_NONE ||
+      state.vtxDesc[GX_VA_TEX0] == GX_NONE) return false;
+
+  const auto& base = state.tevStages[0];
+  const auto& cloud = state.tevStages[1];
+  const auto& other = state.tevStages[2];
+  const auto& lit = state.tevStages[3];
+  const auto& finish = state.tevStages[4];
+  for (const auto* stage : {&base, &other}) {
+    if (!plain_sample(state, *stage) || stage->channelId != GX_COLOR0A0 ||
+        stage->tevSwapRas >= MaxTevSwap || state.tevSwapTable[stage->tevSwapRas] ||
+        stage->colorOp != TevOp{}) return false;
+  }
+  if (base.texMapId != GX_TEXMAP0 || base.texCoordId != GX_TEXCOORD0 ||
+      base.colorPass != ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASA, GX_CC_ZERO} ||
+      base.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_RASA, GX_CA_TEXA, GX_CA_ZERO} ||
+      cloud.texMapId != GX_TEXMAP1 || cloud.texCoordId != GX_TEXCOORD1 ||
+      cloud.colorOp != TevOp{GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TEVREG2} ||
+      cloud.colorPass != ColorPass{GX_CC_ZERO, GX_CC_ONE, GX_CC_KONST, GX_CC_TEXC} ||
+      other.texMapId != GX_TEXMAP2 || other.texCoordId != GX_TEXCOORD2 ||
+      other.colorPass != ColorPass{GX_CC_TEXC, GX_CC_ZERO, GX_CC_RASA, GX_CC_CPREV} ||
+      lit.channelId != GX_COLOR0A0 || lit.colorOp != TevOp{GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4} ||
+      lit.colorPass != ColorPass{GX_CC_ZERO, GX_CC_RASC, GX_CC_CPREV, GX_CC_ZERO} ||
+      finish.colorOp != TevOp{} || finish.colorPass != ColorPass{GX_CC_KONST, GX_CC_C2, GX_CC_CPREV, GX_CC_C0})
+    return false;
+
+  // GX coord 2 normally consumes TEX1, but can reuse TEX0 (F_SP122).
+  // Always submit the two resolved streams, even when they coincide.
+  d3d9::TextureStage second;
+  secondGen.setup(second, state, layout, other.texCoordId);
+  if (!baseGen.separate || baseGen.config.src != GX_TG_TEX0 || draw.base.projectedUV ||
+      draw.base.uvTransform != d3d9::Identity || !secondGen.separate ||
+      (secondGen.config.src != GX_TG_TEX0 &&
+       (secondGen.config.src != GX_TG_TEX1 || state.vtxDesc[GX_VA_TEX1] == GX_NONE)) ||
+      second.projectedUV || second.uvTransform != d3d9::Identity) return false;
+  draw.secondary = std::make_unique<d3d9::SecondaryTexture>();
+  draw.secondary->groundBlend = true;
+  draw.secondary->map = other.texMapId;
+  draw.secondary->stage = std::move(second);
+  return true;
+}
+
 // Match the TEV recipes, never a room, texture name or size. In particular
 // the same intensity image drives both additive detail and the multiply.
 bool water_material(d3d9::Draw& draw, const GXState& state, GXTexMapID map, const Layout& layout,
@@ -692,6 +745,120 @@ std::optional<d3d9::TextureTint> blended_tint(const GXState& state, GXTexMapID m
     }
   }
   return std::nullopt;
+}
+
+// JPA mode 3. The batched path splits the register LERP across two stages,
+// moving both colours to the vertices. Only the first sample can be indirect.
+bool particle_ramp(d3d9::Draw& draw, const GXState& state, GXTexMapID map, const TexGen& texgen) {
+  if (draw.sky || !draw.perspective || !draw.depthTest || draw.depthWrite || !draw.colorWrite ||
+      draw.blendMode != GX_BM_BLEND || draw.srcBlend != GX_BL_SRCALPHA ||
+      (draw.dstBlend != GX_BL_INVSRCALPHA && draw.dstBlend != GX_BL_ONE) ||
+      map != GX_TEXMAP0 || !state.numTevStages || state.numTevStages > 3 || state.numIndStages > 1 ||
+      state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE || state.vtxDesc[GX_VA_NRM] != GX_NONE ||
+      state.vtxDesc[GX_VA_TEX0] == GX_NONE || !texgen.separate || texgen.config.src != GX_TG_TEX0 ||
+      texgen.config.type != GX_TG_MTX2x4) return false;
+
+  const auto& first = state.tevStages[0];
+  if (first.texMapId != map || first.texCoordId != GX_TEXCOORD0) return false;
+  for (u32 i = 0; i < state.numTevStages; ++i) {
+    const auto& stage = state.tevStages[i];
+    if (stage.colorOp != TevOp{} || stage.alphaOp != TevOp{} ||
+        stage.tevSwapTex >= MaxTevSwap || state.tevSwapTable[stage.tevSwapTex] ||
+        stage.tevSwapRas >= MaxTevSwap || state.tevSwapTable[stage.tevSwapRas] ||
+        ((i || !state.numIndStages) && !plain_sample(state, stage))) return false;
+  }
+
+  const bool batched = first.colorPass == ColorPass{GX_CC_ZERO, GX_CC_RASC, GX_CC_TEXC, GX_CC_ZERO};
+  if (batched) {
+    const auto& second = state.tevStages[1];
+    if (state.numTevStages < 2 || first.channelId != GX_COLOR0A0 || second.channelId != GX_COLOR1A1 ||
+        second.texMapId != map || second.texCoordId != GX_TEXCOORD0 ||
+        second.colorPass != ColorPass{GX_CC_RASC, GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV} ||
+        second.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV} ||
+        state.numChans != 2 || state.vtxDesc[GX_VA_CLR0] != GX_DIRECT || state.vtxDesc[GX_VA_CLR1] != GX_DIRECT)
+      return false;
+    for (auto channel : {GX_COLOR0, GX_COLOR1, GX_ALPHA0}) {
+      const auto& cfg = state.colorChannelConfig[channel];
+      if (cfg.lightingEnabled || cfg.matSrc != GX_SRC_VTX) return false;
+    }
+  } else if (first.colorPass != ColorPass{GX_CC_C1, GX_CC_C0, GX_CC_TEXC, GX_CC_ZERO} ||
+             state.vtxDesc[GX_VA_CLR0] != GX_NONE || state.vtxDesc[GX_VA_CLR1] != GX_NONE) {
+    return false;
+  }
+  const auto alpha = batched ? GX_CA_RASA : GX_CA_A0;
+  const bool primaryOnly = first.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, alpha};
+  if (!primaryOnly && first.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_TEXA, alpha, GX_CA_ZERO}) return false;
+
+  // JPA uses untransformed TEX0 for the auxiliary maps. The primary
+  // animation is either already in TEX0 or retained in D3DTS_TEXTURE0.
+  const auto auxiliary = [&](GXTexCoordID coord) {
+    const auto& gen = state.tcgs[coord];
+    return gen.src == GX_TG_TEX0 && gen.type == GX_TG_MTX2x4 && !gen.normalize && gen.mtx == GX_IDENTITY &&
+           gen.postMtx == GX_PTIDENTITY && state.vtxDesc[GX_VA_TEX0MTXIDX + coord] == GX_NONE;
+  };
+  const u32 maskIndex = batched ? 2 : 1;
+  if (state.numTevStages > maskIndex + 1) return false;
+  const bool hasMask = state.numTevStages > maskIndex;
+  if (hasMask) {
+    const auto& mask = state.tevStages[maskIndex];
+    if (mask.texMapId != GX_TEXMAP3 || mask.texCoordId != (state.numIndStages ? GX_TEXCOORD2 : GX_TEXCOORD1) ||
+        !auxiliary(mask.texCoordId) ||
+        mask.colorPass != ColorPass{GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV, GX_CC_ZERO} ||
+        mask.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_TEXA, GX_CA_APREV, GX_CA_ZERO}) return false;
+  }
+  if (state.numIndStages) {
+    const auto& ind = state.indStages[0];
+    const auto& mtx = state.indTexMtxs[0].mtx;
+    if (ind.texMapId != GX_TEXMAP2 || ind.texCoordId != GX_TEXCOORD1 || !auxiliary(ind.texCoordId) ||
+        ind.scaleS != GX_ITS_1 || ind.scaleT != GX_ITS_1 || first.indTexStage != GX_INDTEXSTAGE0 ||
+        first.indTexMtxId != GX_ITM_0 || first.indTexFormat != GX_ITF_8 || first.indTexBiasSel != GX_ITB_STU ||
+        first.indTexAlphaSel != GX_ITBA_OFF || first.indTexWrapS != GX_ITW_OFF || first.indTexWrapT != GX_ITW_OFF ||
+        first.indTexAddPrev || first.indTexUseOrigLOD || mtx.m0.y || mtx.m1.x || mtx.m2.x || mtx.m2.y ||
+        (batched && draw.base.uvTransform != d3d9::Identity)) return false;
+  }
+
+  draw.particle = std::make_unique<d3d9::ParticleRamp>();
+  auto& ramp = *draw.particle;
+  ramp.batched = batched;
+  if (hasMask) {
+    ramp.mask = std::make_unique<d3d9::ShadeMask>();
+    ramp.mask->map = GX_TEXMAP3;
+  }
+  if (state.numIndStages) {
+    ramp.indirect = std::make_unique<d3d9::ShadeMask>();
+    ramp.indirect->map = GX_TEXMAP2;
+    const auto& mtx = state.indTexMtxs[0];
+    ramp.scaleS = std::ldexp(mtx.mtx.m0.x, mtx.scaleExp);
+    ramp.scaleT = std::ldexp(mtx.mtx.m1.y, mtx.scaleExp);
+  }
+  draw.tint.reset();
+  draw.textureAlphaFactor.reset();
+  draw.rasterAlphaOnly = primaryOnly;
+  return true;
+}
+
+// JPA colour mode 5 uses the texture for coverage alone. The immediate path
+// supplies RGBA through REG0 and the batched path moves it to COLOR0.
+void coverage_mask(d3d9::Draw& draw, const GXState& state, GXTexMapID map) {
+  if (state.numTevStages != 1 || map != GX_TEXMAP0 || !draw.perspective || !draw.depthTest || draw.depthWrite ||
+      draw.blendMode != GX_BM_BLEND || draw.srcBlend != GX_BL_SRCALPHA ||
+      (draw.dstBlend != GX_BL_INVSRCALPHA && draw.dstBlend != GX_BL_ONE) || state.numIndStages) return;
+  const auto& stage = state.tevStages[0];
+  if (stage.texCoordId != GX_TEXCOORD0 || !plain_sample(state, stage) ||
+      stage.colorOp != TevOp{} || stage.alphaOp != TevOp{}) return;
+  if (stage.colorPass == ColorPass{GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C0} &&
+      stage.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_TEXA, GX_CA_A0, GX_CA_ZERO}) {
+    const u32 rgb = material_color(state.colorRegs[GX_TEVREG0]) & 0xffffff;
+    draw.tint = d3d9::TextureTint{0, rgb, 0, 0, d3d9::TintInput::Constant};
+  } else if (stage.colorPass == ColorPass{GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_RASC} &&
+             stage.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO} &&
+             stage.channelId == GX_COLOR0A0 && state.numChans == 1 && state.vtxDesc[GX_VA_CLR0] == GX_DIRECT &&
+             stage.tevSwapRas < MaxTevSwap && !state.tevSwapTable[stage.tevSwapRas]) {
+    const auto& rgb = state.colorChannelConfig[GX_COLOR0];
+    const auto& alpha = state.colorChannelConfig[GX_ALPHA0];
+    draw.rasterColorOnly = !rgb.lightingEnabled && !alpha.lightingEnabled &&
+                           rgb.matSrc == GX_SRC_VTX && alpha.matSrc == GX_SRC_VTX;
+  }
 }
 
 // The dome and outer haze pass C0 through A. Haze coverage is A0 times
@@ -992,11 +1159,40 @@ bool build_indices(std::vector<u16>& result, GXPrimitive prim, u16 count, Bytes 
 }
 } // namespace
 
+void apply_ground_color(d3d9::Draw& draw, const GXState& state, AuroraTerrainRole role) noexcept {
+  if (!draw.secondary || !draw.secondary->groundBlend || state.colorChannelConfig[GX_COLOR0].matSrc != GX_SRC_VTX)
+    return;
+
+  u32 floor;
+  switch (role) {
+  case AURORA_TERRAIN_PAINTED_BASE:
+    draw.secondary->paintedBase = true;
+    return;
+  case AURORA_TERRAIN_SOFT_SHADING: floor = 153; break; // 60% rock and sand
+  case AURORA_TERRAIN_TINT: floor = 230; break; // ~90% rock and gravel
+  default: return;
+  }
+
+  // Remix multiplies before gamma conversion. Lift the peak channel on a quadratic
+  // curve, scaling RGB together to keep the tint. Alpha still selects the two layers.
+  draw.secondary->paintedBase = true;
+  for (auto& vertex : draw.secondary->vertices) {
+    auto& color = vertex.base.color;
+    const u32 r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
+    const u32 peak = std::max({r, g, b});
+    if (peak == 255) continue;
+    const u32 target = floor + ((255 - floor) * peak * peak + 32512) / 65025;
+    const auto scale = [=](u32 channel) { return peak ? (channel * target + peak / 2) / peak : target; };
+    color = (color & 0xff000000u) | (scale(r) << 16) | (scale(g) << 8) | scale(b);
+  }
+}
+
 std::optional<u32> solid_emission_rgb(AuroraEmission kind, const d3d9::Draw& draw, const GXState& state) noexcept {
   if (!draw.perspective || draw.sky || draw.waterGroup || draw.waterLayer != AURORA_WATER_NONE ||
       draw.water != d3d9::WaterRole::None || draw.terrainOverlay || draw.authoredVertexColor || draw.secondary ||
       !draw.base.texture || !draw.colorWrite || !draw.depthTest || !draw.depthWrite || draw.depthFunc != GX_LEQUAL ||
-      draw.blendMode != GX_BM_NONE || state.numTevStages != 1) return std::nullopt;
+      draw.blendMode != GX_BM_NONE ||
+      state.numTevStages != (kind == AURORA_EMISSION_EMBERS ? 2 : 1)) return std::nullopt;
 
   const auto& test = state.alphaCompare;
   if (kind == AURORA_EMISSION_MARK) {
@@ -1020,6 +1216,15 @@ std::optional<u32> solid_emission_rgb(AuroraEmission kind, const d3d9::Draw& dra
   // GX scales compensate for the original lighting. Keep the live colour ratios and
   // tune radiance separately. For two-colour ramps only the bright end emits.
   switch (kind) {
+  case AURORA_EMISSION_EMBERS: {
+    // m_maki00 adds C1 * (1 - TEXA) to the lit wood. BRK animates red.
+    const auto& add = state.tevStages[1];
+    if (scale != GX_CS_SCALE_4 || c != ColorPass{GX_CC_KONST, GX_CC_TEXC, GX_CC_RASC, GX_CC_C0} ||
+        !plain_sample(state, add) || add.texMapId != stage.texMapId || add.texCoordId != stage.texCoordId ||
+        add.colorOp != TevOp{GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1} ||
+        add.colorPass != ColorPass{GX_CC_C1, GX_CC_ZERO, GX_CC_TEXA, GX_CC_CPREV}) return std::nullopt;
+    return reg(GX_TEVREG1);
+  }
   case AURORA_EMISSION_SWITCH:
   case AURORA_EMISSION_SOL:
   case AURORA_EMISSION_LARGE_SOL:
@@ -1091,7 +1296,7 @@ bool is_twilight_room_color(const d3d9::Draw& draw, const GXState& state) noexce
 bool is_terrain_overlay(const d3d9::Draw& draw, const GXState& state) noexcept {
   const auto& test = state.alphaCompare;
   // MAT3 stores ALWAYS OR ALWAYS. J3DPEBlockXlu emits the equivalent AND.
-  if (!draw.perspective || draw.sky || draw.palette || draw.water != d3d9::WaterRole::None ||
+  if (!draw.perspective || draw.sky || draw.palette || draw.particle || draw.water != d3d9::WaterRole::None ||
       draw.waterLayer != AURORA_WATER_NONE || !draw.base.texture || !draw.colorWrite ||
       draw.cull != GX_CULL_BACK || !draw.depthTest || draw.depthFunc != GX_LEQUAL || draw.depthWrite ||
       draw.blendMode != GX_BM_BLEND || draw.srcBlend != GX_BL_SRCALPHA || draw.dstBlend != GX_BL_INVSRCALPHA ||
@@ -1132,6 +1337,7 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
   }
   draw.tint = texture_tint(state, map);
   if (!sky && !draw.tint) draw.tint = blended_tint(state, map);
+  if (!sky && !draw.tint) coverage_mask(draw, state, map);
   draw.textureAlphaFactor = texture_alpha_factor(state, map);
   const auto alphaScale = sky && state.numTevStages == 1 ? sky_material(draw, material, state) : 255u;
   if (draw.rasterAlphaOnly) draw.textureAlphaFactor.reset();
@@ -1173,7 +1379,11 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
   }
 
   TexGen secondGen;
-  if (water_material(draw, state, map, layout, texgen, secondGen)) {
+  if (particle_ramp(draw, state, map, texgen)) {
+    draw.particle->vertices.reserve(vertexCount);
+  } else if (water_material(draw, state, map, layout, texgen, secondGen)) {
+    draw.textureAlphaFactor.reset();
+  } else if (state.numTevStages == 5 && !mixed && ground_blend(draw, state, layout, texgen, secondGen)) {
     draw.textureAlphaFactor.reset();
   } else if (state.numTevStages == 3) {
     if (!sky || (!sky_clouds(draw, state, layout, secondGen) &&
@@ -1191,8 +1401,12 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
     draw.palette->vertices.reserve(vertexCount);
   } else if (draw.secondary) {
     draw.secondary->vertices.reserve(vertexCount);
-  } else {
+  } else if (!draw.particle) {
     draw.vertices.reserve(vertexCount);
+  }
+  std::array<u32, 2> endpoints{};
+  if (draw.particle && !draw.particle->batched) {
+    endpoints = {material_color(state.colorRegs[GX_TEVREG0]), material_color(state.colorRegs[GX_TEVREG1])};
   }
   for (u32 i = 0; i < vertexCount; ++i) {
     const u8* vertex = vertices.data() + i * layout.stride;
@@ -1201,6 +1415,12 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
       return false;
     }
     const auto uv = texgen.uv(state, inputs, vertex);
+    if (draw.particle) {
+      const auto* colors = draw.particle->batched ? inputs.color : endpoints.data();
+      draw.particle->vertices.push_back({inputs.pos.x, inputs.pos.y, inputs.pos.z, inputs.nrm.x, inputs.nrm.y,
+                                         inputs.nrm.z, colors[0], colors[1], uv.x, uv.y});
+      continue;
+    }
     // Generate both sets from the original GX inputs, before mixed PN
     // matrices can change the position or normal used by the second map.
     const auto secondary = draw.secondary ? secondGen.uv(state, inputs, vertex) : Vec{};

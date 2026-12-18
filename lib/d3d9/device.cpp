@@ -1,5 +1,6 @@
 #include "backend.hpp"
 #include "fog.hpp"
+#include "particle_mask.hpp"
 #include "texture.hpp"
 #include "water_normal.hpp"
 #include "water.hpp"
@@ -53,12 +54,14 @@ struct CachedTexture {
   std::weak_ptr<const Texture> source;
   ComPtr<IDirect3DTexture9> image;
   ComPtr<IDirect3DTexture9> ripple;
+  ComPtr<IDirect3DTexture9> embers;
   RippleSettings rippleSettings;
 };
 
 // The FIFO consumer alone appends draws. Its drain barrier publishes the complete list
 // before the window thread touches it. Only the window thread touches COM resources.
 std::vector<Draw> s_draws;
+ParticleMaskCache s_particleMasks;
 bool s_offscreen{};
 SkyFrame s_sky{};
 using SetTwilightSky = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD);
@@ -85,6 +88,7 @@ MarkMaterial s_setStaticDecal{};
 MarkMaterial s_setVertexColor{};
 using SetEmission = HRESULT(WINAPI*)(D3DMATERIAL9*, float);
 SetEmission s_setEmission{};
+SetEmission s_setMaskedEmission{};
 using SetFog = HRESULT(WINAPI*)(IDirect3DDevice9*, const FogV1*);
 SetFog s_setFog{};
 using SetBloom = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, DWORD, DWORD, DWORD, float);
@@ -157,6 +161,7 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
     s_setWaterV2 = reinterpret_cast<SetWaterV2>(GetProcAddress(s_module, "DusklightWaterV2"));
     s_setWaterV3 = reinterpret_cast<SetWaterV3>(GetProcAddress(s_module, "DusklightWaterV3"));
     s_setStaticDecal = reinterpret_cast<MarkMaterial>(GetProcAddress(s_module, "DusklightStaticDecalV1"));
+    s_setMaskedEmission = reinterpret_cast<SetEmission>(GetProcAddress(s_module, "DusklightSetMaskedEmissionV1"));
     s_setEmission = reinterpret_cast<SetEmission>(GetProcAddress(s_module, "DusklightSetEmissionV1"));
     s_setVertexColor = reinterpret_cast<MarkMaterial>(GetProcAddress(s_module, "DusklightSetVertexColorV1"));
   }
@@ -272,6 +277,7 @@ IDirect3DTexture9* texture_for(const std::shared_ptr<const Texture>& source) noe
   auto& entry = s_textures[source.get()];
   if (entry.source.lock() != source) {
     entry.ripple.Reset();
+    entry.embers.Reset();
     entry.image.Attach(upload_rgba(source->rgba, source->width, source->height));
     entry.source = source;
   }
@@ -379,6 +385,29 @@ bool has_modifier(const Draw& draw) noexcept {
 void disable_stage(DWORD index) noexcept {
   s_device->SetTextureStageState(index, D3DTSS_COLOROP, D3DTOP_DISABLE);
   s_device->SetTextureStageState(index, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+}
+
+void set_ground_blend(const Draw& draw) noexcept {
+  auto* d = s_device.Get();
+  set_sampler(0, draw.base);
+  d->SetRenderState(D3DRS_TEXTUREFACTOR, 0xffffffff);
+  d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+  d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+  d->SetTextureStageState(0, D3DTSS_COLOROP, draw.secondary->paintedBase ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
+  d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR);
+  d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+  // If the second upload failed, retain the opaque base without a Remix marker.
+  auto* second = texture_for(draw.secondary->stage.texture);
+  if (!second) return;
+  set_sampler(1, draw.secondary->stage);
+  d->SetTexture(1, second);
+  d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
+  d->SetTextureStageState(1, D3DTSS_CONSTANT, 0x44554701); // Dusklight ground blend v1
+  d->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+  d->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TEXTURE);
+  d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_BLENDDIFFUSEALPHA);
+  d->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+  d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
 }
 
 // Keep both scrolling samples independent. RGB uses their product to
@@ -610,9 +639,31 @@ bool bind_surface(const WaterSurface& surface, IDirect3DTexture9* image, D3DMATE
 }
 
 bool mark_emission(const Draw& draw, D3DMATERIAL9& previous) noexcept {
-  if (!s_setEmission) return false;
+  const bool embers = draw.emission == AURORA_EMISSION_EMBERS;
+  const auto mark = embers ? s_setMaskedEmission : s_setEmission;
+  if (!mark) return false;
   float gain = 1.f;
   switch (draw.emission) {
+  case AURORA_EMISSION_EMBERS: {
+    const float red = float((draw.emissionRGB >> 16) & 255) / 255.f;
+    if (red == 0.f) return false;
+    gain = 1.6f * red * red;
+    // The base was bound by set_material. Cache the static inverse-alpha
+    // mask alongside that revision, leaving the live BRK gain out of it.
+    const auto& base = *draw.base.texture;
+    auto& mask = s_textures.at(&base).embers;
+    if (!mask) {
+      std::vector<uint8_t> rgba(base.rgba.size(), 0);
+      for (size_t i = 0; i < rgba.size(); i += 4) {
+        rgba[i] = 255 - base.rgba[i + 3];
+        rgba[i + 3] = 255;
+      }
+      mask.Attach(upload_rgba(rgba, base.width, base.height));
+    }
+    if (!mask || !check(s_device->SetTexture(1, mask.Get()), "Bind ember mask")) return false;
+    break;
+  }
+  case AURORA_EMISSION_TORCH: gain = 10.f; break; // Multiplier on the additive override.
   case AURORA_EMISSION_LAVA: gain = 1.8f; break;
   case AURORA_EMISSION_WINDOW: gain = 6.f; break;
   // The arch and dome share a backing that supplies the main light for the arena.
@@ -624,23 +675,58 @@ bool mark_emission(const Draw& draw, D3DMATERIAL9& previous) noexcept {
   }
   // A Beamos pulse can reach true black. Retain its zero multiplier below,
   // otherwise the default white texture factor flashes for the off frame.
-  if (draw.emissionRGB) {
+  if (draw.emissionRGB || draw.emission == AURORA_EMISSION_TORCH) {
     if (!check(s_device->GetMaterial(&previous), "Read emitter material")) return false;
     auto marked = previous;
-    if (!check(s_setEmission(&marked, gain), "DusklightSetEmissionV1") ||
+    if (!check(mark(&marked, gain), "Mark emitter") ||
         !check(s_device->SetMaterial(&marked), "Bind emitter material")) return false;
   }
 
+  if (draw.emission == AURORA_EMISSION_TORCH) return true; // Preserve LERP and displacement scale.
   if (draw.emission == AURORA_EMISSION_WINDOW || draw.emission == AURORA_EMISSION_SKYLIGHT)
     return true; // Preserve DIFFUSE × TEXTURE.
   // Remix reads one texture and a live multiplier. Keep the native path intact
   // and preserve alpha even when the game's colour stage used a two-colour ramp.
-  const DWORD factor = (DWORD(draw.textureAlphaFactor.value_or(255)) << 24) | draw.emissionRGB;
+  const DWORD factor = (DWORD(draw.textureAlphaFactor.value_or(255)) << 24) | (embers ? 0xffffffu : draw.emissionRGB);
   s_device->SetRenderState(D3DRS_TEXTUREFACTOR, factor);
   s_device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
   s_device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TEXTURE);
   s_device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
   return draw.emissionRGB != 0;
+}
+
+// D3D9 natively interpolates DIFFUSE and SPECULAR using the original
+// texture. Leave stage 1 disabled so a missing helper or plain D3D9 can
+// still display the ramp. Remix samples the optional helper at raw TEX0.
+void set_particle(const Draw& draw) noexcept {
+  auto* d = s_device.Get();
+  set_sampler(0, draw.base);
+  d->SetTextureStageState(0, D3DTSS_COLORARG0, D3DTA_TEXTURE);
+  d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+  d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR);
+  d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_LERP);
+  d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+  d->SetTextureStageState(0, D3DTSS_ALPHAOP, draw.rasterAlphaOnly ? D3DTOP_SELECTARG1 : D3DTOP_MODULATE);
+  d->SetRenderState(D3DRS_TEXTUREFACTOR, 0xffffffff);
+
+  const auto& ramp = *draw.particle;
+  if (!s_initializeRemix || (!ramp.mask && !ramp.indirect)) return;
+  const auto* mask = ramp.mask ? &ramp.mask->stage : nullptr;
+  const auto* indirect = ramp.indirect ? &ramp.indirect->stage : nullptr;
+  const auto helper = s_particleMasks.get(draw.base, mask, indirect);
+  if (!helper) return;
+  const float scale = ramp.scaleS / float(draw.base.texture->width);
+  if (indirect && scale != ramp.scaleT / float(draw.base.texture->height)) return;
+  auto* image = texture_for(helper);
+  if (!image || !check(d->SetTexture(1, image), "Bind particle helper")) return;
+  set_sampler(1, indirect ? draw.base : *mask);
+  d->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+  d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 0);
+  // Mode 1 is an ordinary RGBA mask. Mode 2 uses the direct intensity
+  // for the second endpoint. Mode 3 uses the displaced sample for both.
+  const DWORD mode = indirect ? (ramp.batched ? 2 : 3) : 1;
+  if (indirect) d->SetRenderState(D3DRS_TEXTUREFACTOR, std::bit_cast<DWORD>(scale));
+  d->SetTextureStageState(1, D3DTSS_CONSTANT, 0x44555000 | mode);
 }
 
 bool set_material(const Draw& draw, const WaterSurface* surface, D3DMATERIAL9& previous, bool& bound) noexcept {
@@ -670,10 +756,18 @@ bool set_material(const Draw& draw, const WaterSurface* surface, D3DMATERIAL9& p
     return false;
   }
   d->SetTexture(0, image);
+  if (draw.particle) {
+    set_particle(draw);
+    return true;
+  }
   if (surface && (draw.water == WaterRole::Shimmer || draw.water == WaterRole::Murk) &&
       (bound = bind_surface(*surface, image, previous))) return true;
   // Fall back to the base sample if the secondary image is unavailable.
   if (draw.water != WaterRole::None && set_water(draw, image)) return true;
+  if (image && draw.secondary && draw.secondary->groundBlend) {
+    set_ground_blend(draw);
+    return true;
+  }
   if (image && draw.secondary && draw.secondary->cloud) {
     if (auto* second = texture_for(draw.secondary->stage.texture)) {
       set_clouds(draw, second);
@@ -697,7 +791,7 @@ bool set_material(const Draw& draw, const WaterSurface* surface, D3DMATERIAL9& p
   const DWORD mask = input == TintInput::RasterAlpha ? D3DTA_DIFFUSE | D3DTA_ALPHAREPLICATE
                      : input == TintInput::RasterColor ? D3DTA_DIFFUSE : D3DTA_TEXTURE;
   d->SetTextureStageState(0, D3DTSS_COLORARG2, ramp ? D3DTA_TFACTOR : mask);
-  const bool modulate = input == TintInput::RasterColor || (image && input != TintInput::Constant);
+  const bool modulate = input == TintInput::RasterColor || (image && input != TintInput::Constant && !draw.rasterColorOnly);
   d->SetTextureStageState(0, D3DTSS_COLOROP, ramp ? D3DTOP_LERP : modulate ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
   d->SetTextureStageState(0, D3DTSS_ALPHAARG1, draw.textureAlphaFactor ? D3DTA_TFACTOR : D3DTA_DIFFUSE);
   const auto* shade = draw.secondary ? draw.secondary->shade.get() : nullptr;
@@ -986,6 +1080,8 @@ void replay() noexcept {
   d->SetVertexShader(nullptr);
   d->SetPixelShader(nullptr);
   constexpr DWORD vertexFormat = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE;
+  static_assert(sizeof(ParticleVertex) == 40 && offsetof(ParticleVertex, primary) == 24 &&
+                offsetof(ParticleVertex, secondary) == 28 && offsetof(ParticleVertex, u) == 32);
   constexpr DWORD blendFormat = D3DFVF_XYZB2 | D3DFVF_LASTBETA_UBYTE4 | D3DFVF_NORMAL | D3DFVF_DIFFUSE;
   static_assert(sizeof(BlendVertex) == 52 && offsetof(BlendVertex, indices) == 16 &&
                 offsetof(BlendVertex, nx) == 20 && offsetof(BlendVertex, u) == 36);
@@ -999,6 +1095,7 @@ void replay() noexcept {
   set_blending(false);
   size_t skySlot = 0;
   d->SetRenderState(D3DRS_LIGHTING, FALSE);
+  d->SetRenderState(D3DRS_SPECULARENABLE, FALSE);
   d->SetRenderState(D3DRS_FOGENABLE, FALSE);
   d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
   d->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
@@ -1033,7 +1130,8 @@ void replay() noexcept {
     if (!set_viewport(draw, projection)) {
       continue;
     }
-    const DWORD format = (draw.palette ? blendFormat : vertexFormat) | (draw.secondary ? D3DFVF_TEX2 : D3DFVF_TEX1);
+    const DWORD format = (draw.palette ? blendFormat : vertexFormat) | (draw.secondary ? D3DFVF_TEX2 : D3DFVF_TEX1) |
+                         (draw.particle ? D3DFVF_SPECULAR : 0);
     if (format != currentFormat) {
       if (!check(d->SetFVF(format), "SetFVF")) continue;
       currentFormat = format;
@@ -1054,11 +1152,12 @@ void replay() noexcept {
     }
     const bool decal = draw.terrainOverlay && !bound && s_setStaticDecal &&
                        check(s_setStaticDecal(d, &previous), "DusklightStaticDecalV1");
-    const bool authored = draw.authoredVertexColor && !bound && !draw.terrainOverlay && s_setVertexColor &&
+    const bool authored = (draw.authoredVertexColor || draw.rasterColorOnly) &&
+                          !bound && !draw.terrainOverlay && s_setVertexColor &&
                           check(s_setVertexColor(d, &previous), "DusklightSetVertexColorV1");
     const bool emissive = draw.emission != AURORA_EMISSION_NONE && !bound && !decal && !authored &&
                           mark_emission(draw, previous);
-    if (authored) apply_room_vertex_gain(draw);
+    if (authored && draw.authoredVertexColor) apply_room_vertex_gain(draw);
     if (blending != bool(draw.palette)) set_blending(bool(draw.palette));
     transform(D3DTS_VIEW, draw.perspective ? view : identity);
     transform(D3DTS_PROJECTION, to_d3d(projection));
@@ -1087,19 +1186,28 @@ void replay() noexcept {
     } else {
       const auto mv = to_d3d(draw.modelView);
       transform(D3DTS_WORLD, draw.perspective ? DirectX::XMMatrixMultiply(mv, inverseView) : mv);
-      if (draw.secondary) {
+      if (draw.particle) {
+        submit(draw.particle->vertices.data(), sizeof(ParticleVertex), static_cast<UINT>(count), 0, indexCount);
+      } else if (draw.secondary) {
         submit(draw.secondary->vertices.data(), sizeof(DualUVVertex), static_cast<UINT>(count), 0, indexCount);
       } else {
         submit(draw.vertices.data(), sizeof(Vertex), static_cast<UINT>(count), 0, indexCount);
       }
     }
+    if (draw.emission == AURORA_EMISSION_EMBERS) d->SetTexture(1, nullptr);
     if (bound || decal || authored || emissive) check(d->SetMaterial(&previous), "Restore draw material");
     if (bound) {
       d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
     }
-    if (draw.water != WaterRole::None) {
+    if (draw.particle && (draw.particle->mask || draw.particle->indirect)) {
+      d->SetTexture(1, nullptr);
+      d->SetTextureStageState(1, D3DTSS_CONSTANT, 0);
+      d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
+      d->SetRenderState(D3DRS_TEXTUREFACTOR, 0xffffffff);
+    } else if (draw.water != WaterRole::None) {
       clear_water(draw);
     } else if (draw.secondary) {
+      if (draw.secondary->groundBlend) d->SetTextureStageState(1, D3DTSS_CONSTANT, 0);
       const DWORD last = draw.secondary->shade || draw.secondary->cloud || has_modifier(draw) ? 2 : 1;
       for (DWORD index = 1; index <= last; ++index) {
         disable_stage(index);
@@ -1142,6 +1250,7 @@ void shutdown() noexcept {
     s_device->EndScene();
   }
   s_draws.clear();
+  s_particleMasks.clear();
   s_textures.clear();
   s_skyBuffers.clear();
 #ifdef AURORA_REMIX_LIGHT_TEST

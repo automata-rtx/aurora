@@ -498,7 +498,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
 #if defined(AURORA_D3D9)
 static u64 waterGroup{};
 static AuroraWaterLayer waterLayer{};
-static bool terrainCandidate{};
+static AuroraTerrainRole terrainRole{};
 static bool twilightRoom{};
 static AuroraEmission emission{};
 static bool wallActive{}, wallValid{};
@@ -563,9 +563,15 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
       }
     }
   }
+  const bool terrainCandidate = terrainRole == AURORA_TERRAIN_OVERLAY;
+  if (terrainRole != AURORA_TERRAIN_NONE && !terrainCandidate)
+    apply_ground_color(draw, g_gxState, terrainRole);
   draw.terrainOverlay = terrainCandidate && is_terrain_overlay(draw, g_gxState);
   if (emission != AURORA_EMISSION_NONE && !terrainCandidate && !wallActive) {
-    if (auto rgb = solid_emission_rgb(emission, draw, g_gxState)) {
+    if (emission == AURORA_EMISSION_TORCH) {
+      // particle_ramp already validated SRCALPHA, depth and TEV state.
+      if (draw.particle && draw.dstBlend == GX_BL_ONE) draw.emission = emission;
+    } else if (auto rgb = solid_emission_rgb(emission, draw, g_gxState)) {
       draw.emissionRGB = *rgb;
       draw.emission = emission;
     }
@@ -831,10 +837,10 @@ void handle_aurora(ByteReader& reader) noexcept {
 #if defined(AURORA_D3D9)
     if (d3d9::active()) wall_group(enabled);
 #endif
-  } else if (subCmd == GX_AURORA_TERRAIN_OVERLAY) {
-    [[maybe_unused]] const bool enabled = reader.read<u8>() != 0;
+  } else if (subCmd == GX_AURORA_TERRAIN_ROLE) {
+    [[maybe_unused]] const auto role = reader.read<u8>();
 #if defined(AURORA_D3D9)
-    terrainCandidate = enabled;
+    terrainRole = static_cast<AuroraTerrainRole>(role);
 #endif
   } else if (subCmd == GX_AURORA_EMISSION) {
     [[maybe_unused]] const auto kind = reader.read<u8>();

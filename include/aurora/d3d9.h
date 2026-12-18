@@ -23,8 +23,13 @@ enum AuroraWaterLayer {
 };
 void aurora_d3d9_water_group(const void* instance, enum AuroraWaterLayer layer);
 
-// Scope a candidate ground overlay to the following GX shape commands.
-#define GX_AURORA_TERRAIN_OVERLAY 0x003D
+// Per-shape hint only. The receiver still validates the GX recipe.
+#define GX_AURORA_TERRAIN_ROLE 0x003D
+enum AuroraTerrainRole {
+    AURORA_TERRAIN_NONE, AURORA_TERRAIN_OVERLAY, AURORA_TERRAIN_PAINTED_BASE,
+    AURORA_TERRAIN_SOFT_SHADING, AURORA_TERRAIN_TINT
+};
+void aurora_d3d9_terrain_role(enum AuroraTerrainRole role);
 void aurora_d3d9_terrain_overlay(int enabled);
 
 // Bracket one rigid architectural shape, including all of its GX strips.
@@ -35,13 +40,13 @@ void aurora_d3d9_wall_group(int enabled);
 #define GX_AURORA_TWILIGHT_ROOM 0x0043
 void aurora_d3d9_twilight_room(int enabled);
 
-// Bracket a candidate solid emitter. Aurora validates the actual TEV state at each draw.
+// Bracket a candidate emitter. Aurora validates the actual TEV state at each draw.
 #define GX_AURORA_EMISSION 0x0044
 enum AuroraEmission {
     AURORA_EMISSION_NONE, AURORA_EMISSION_SWITCH, AURORA_EMISSION_SOL, AURORA_EMISSION_LARGE_SOL,
     AURORA_EMISSION_BEAMOS, AURORA_EMISSION_BEAMOS_RAMP, AURORA_EMISSION_HEART, AURORA_EMISSION_MARK,
     AURORA_EMISSION_LAVA, AURORA_EMISSION_WINDOW, AURORA_EMISSION_EYE,
-    AURORA_EMISSION_SKYLIGHT, AURORA_EMISSION_COUNT
+    AURORA_EMISSION_SKYLIGHT, AURORA_EMISSION_TORCH, AURORA_EMISSION_EMBERS, AURORA_EMISSION_COUNT
 };
 void aurora_d3d9_emission(enum AuroraEmission kind);
 

@@ -95,9 +95,13 @@ void aurora_d3d9_set_sky(AuroraSkyList list) {
   GX_WRITE_U8(static_cast<u8>(list));
 }
 
+void aurora_d3d9_terrain_role(AuroraTerrainRole role) {
+  GX_WRITE_AURORA(GX_AURORA_TERRAIN_ROLE);
+  GX_WRITE_U8(static_cast<u8>(role));
+}
+
 void aurora_d3d9_terrain_overlay(int enabled) {
-  GX_WRITE_AURORA(GX_AURORA_TERRAIN_OVERLAY);
-  GX_WRITE_U8(enabled != 0);
+  aurora_d3d9_terrain_role(enabled ? AURORA_TERRAIN_OVERLAY : AURORA_TERRAIN_NONE);
 }
 
 void aurora_d3d9_wall_group(int enabled) {

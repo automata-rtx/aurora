@@ -106,7 +106,8 @@ if (AURORA_ENABLE_GX)
   )
 
   if (AURORA_ENABLE_D3D9)
-    target_sources(gx_fifo_tests PRIVATE gx_d3d9_decode_test.cpp ../lib/gx/d3d9_decode.cpp ../lib/gx/d3d9_fog.cpp)
+    target_sources(gx_fifo_tests PRIVATE gx_d3d9_decode_test.cpp d3d9_particle_mask_test.cpp
+      ../lib/gx/d3d9_decode.cpp ../lib/gx/d3d9_fog.cpp)
   endif ()
   target_include_directories(gx_fifo_tests PRIVATE
     ../include

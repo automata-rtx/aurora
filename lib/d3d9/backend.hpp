@@ -62,6 +62,20 @@ struct ShadeMask {
   TextureStage stage;
   uint32_t map{};
 };
+// Keep both colours in the particle stream, even when a particular frame
+// happens to have a black endpoint. Ordinary meshes keep their original FVF.
+struct ParticleVertex {
+  float x, y, z;
+  float nx, ny, nz;
+  uint32_t primary, secondary;
+  float u, v;
+};
+struct ParticleRamp {
+  std::vector<ParticleVertex> vertices;
+  std::unique_ptr<ShadeMask> mask, indirect;
+  float scaleS{}, scaleT{}; // Indirect matrix in texels, before normalization.
+  bool batched{};
+};
 struct CloudBlend {
   uint32_t shadow{}, lit{}; // RGB endpoints, with final opacity in lit.a
   uint8_t weight{};
@@ -69,6 +83,8 @@ struct CloudBlend {
 struct SecondaryTexture {
   std::optional<CloudBlend> cloud;
   bool coverageMasks{}; // both extra samples multiply alpha, preserving base RGB
+  bool groundBlend{}; // diffuse alpha selects the base albedo, not opacity
+  bool paintedBase{}; // modulate only the first albedo with authored diffuse RGB
   TextureStage stage;
   uint32_t map{}, rgb{};
   std::unique_ptr<ShadeMask> shade;
@@ -88,7 +104,9 @@ struct Draw {
   std::vector<Vertex> vertices;
   std::unique_ptr<SecondaryTexture> secondary;
   std::unique_ptr<MatrixPalette> palette;
+  std::unique_ptr<ParticleRamp> particle;
   auto vertex_count() const noexcept {
+    if (particle) return particle->vertices.size();
     if (palette) return palette->vertices.size();
     return secondary ? secondary->vertices.size() : vertices.size();
   }
@@ -97,6 +115,7 @@ struct Draw {
   bool perspective{};
   uint32_t fogIndex{}; // Frame-local metadata, zero means no GX fog.
   bool sky{}, rasterAlphaOnly{}, terrainOverlay{};
+  bool rasterColorOnly{}; // texture supplies coverage only, preserve unlit vertex RGB
   bool authoredVertexColor{}; // matched room TEV; only use with the Remix vertex-color override
   WaterRole water{};
   uint64_t waterGroup{};

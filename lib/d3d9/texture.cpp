@@ -116,6 +116,13 @@ bool bind_texture(Draw& draw, uint32_t map) noexcept {
   if (!bind_stage(draw.base, map)) {
     return false;
   }
+  if (draw.particle) {
+    for (auto* aux : {draw.particle->mask.get(), draw.particle->indirect.get()}) {
+      if (aux && !bind_stage(aux->stage, aux->map)) {
+        aux->stage.texture.reset();
+      }
+    }
+  }
   // A missing secondary image must never hide the base or reuse an old highlight.
   if (draw.secondary && draw.secondary->shade) {
     auto& shade = *draw.secondary->shade;
