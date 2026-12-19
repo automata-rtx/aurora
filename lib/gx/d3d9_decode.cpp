@@ -1293,6 +1293,26 @@ bool is_twilight_room_color(const d3d9::Draw& draw, const GXState& state) noexce
          (tint.colorOp == TevOp{} && tint.colorPass == ColorPass{GX_CC_C1, GX_CC_CPREV, GX_CC_APREV, GX_CC_ZERO});
 }
 
+bool accepts_surface_family(const d3d9::Draw& draw, const GXState& state) noexcept {
+  const auto& base = state.tevStages[0];
+  if (draw.authoredVertexColor || draw.rasterColorOnly || draw.rasterAlphaOnly || draw.particle ||
+      draw.emission != AURORA_EMISSION_NONE || base.texMapId != GX_TEXMAP0 || base.texCoordId != GX_TEXCOORD0)
+    return false;
+
+  // The outdoor cloud or canopy layer uses the same lit base recipe in daylight.
+  if (state.numTevStages == 3)
+    return state.tevStages[1].texMapId == GX_TEXMAP1 && state.tevStages[1].texCoordId == GX_TEXCOORD1 &&
+           is_twilight_room_color(draw, state);
+
+  const auto& test = state.alphaCompare;
+  return state.numTevStages == 1 && plain_sample(state, base) && draw.base.texture && draw.perspective &&
+         !draw.sky && !draw.terrainOverlay && !draw.waterGroup && draw.waterLayer == AURORA_WATER_NONE &&
+         draw.water == d3d9::WaterRole::None && !draw.secondary && !draw.palette && !draw.tint &&
+         draw.depthTest && draw.depthWrite && draw.colorWrite && draw.blendMode == GX_BM_NONE &&
+         draw.alphaFunc == GX_ALWAYS && test.comp0 == GX_ALWAYS && test.comp1 == GX_ALWAYS &&
+         (test.op == GX_AOP_OR || test.op == GX_AOP_AND) && state.vtxDesc[GX_VA_PNMTXIDX] == GX_NONE;
+}
+
 bool is_terrain_overlay(const d3d9::Draw& draw, const GXState& state) noexcept {
   const auto& test = state.alphaCompare;
   // MAT3 stores ALWAYS OR ALWAYS. J3DPEBlockXlu emits the equivalent AND.

@@ -1399,6 +1399,31 @@ TEST_F(D3D9Decode, SolidEmissionFollowsBrightRegisterAndCutoutCoverage) {
   }
 }
 
+TEST_F(D3D9Decode, SurfaceFamilyRestrictsHintsToOrdinaryOpaqueGeometry) {
+  state.numTevStages = 1;
+  state.tevStages[0].texMapId = GX_TEXMAP0;
+  state.tevStages[0].texCoordId = GX_TEXCOORD0;
+  state.alphaCompare = {GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0};
+  draw.perspective = draw.depthTest = draw.depthWrite = draw.colorWrite = true;
+  draw.base.texture = std::make_shared<d3d9::Texture>();
+  ASSERT_TRUE(accepts_surface_family(draw, state));
+  const auto reject = [&](auto& field, auto value) {
+    const auto saved = field;
+    field = value;
+    EXPECT_FALSE(accepts_surface_family(draw, state));
+    field = saved;
+  };
+  reject(draw.terrainOverlay, true);
+  reject(draw.rasterColorOnly, true);
+  reject(draw.emission, AURORA_EMISSION_SOL);
+  reject(draw.waterLayer, AURORA_WATER_SURFACE);
+  reject(draw.depthWrite, false);
+  reject(draw.blendMode, GX_BM_BLEND);
+  reject(state.alphaCompare.comp0, GX_GEQUAL);
+  reject(state.tevStages[0].texMapId, GX_TEXMAP1);
+  reject(state.numTevStages, 2);
+}
+
 TEST_F(D3D9Decode, TwilightRoomColorRequiresOpaqueLitVertexCloudRecipe) {
   set(GX_VA_NRM, GX_DIRECT, GX_NRM_XYZ, GX_S8, 6);
   set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
@@ -1430,7 +1455,12 @@ TEST_F(D3D9Decode, TwilightRoomColorRequiresOpaqueLitVertexCloudRecipe) {
                       0, 1, 0, 0, 64, 50, 2, 3, 255}));
   draw.base.texture = std::make_shared<d3d9::Texture>();
   ASSERT_TRUE(is_twilight_room_color(draw, state));
+  EXPECT_TRUE(accepts_surface_family(draw, state));
+  draw.authoredVertexColor = true;
+  EXPECT_FALSE(accepts_surface_family(draw, state));
+  draw.authoredVertexColor = false;
   state.numTevStages = 4;
+  EXPECT_FALSE(accepts_surface_family(draw, state));
   EXPECT_FALSE(is_twilight_room_color(draw, state));
   state.tevStages[3].colorPass = {GX_CC_C1, GX_CC_CPREV, GX_CC_APREV, GX_CC_ZERO};
   ASSERT_TRUE(is_twilight_room_color(draw, state));

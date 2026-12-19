@@ -501,6 +501,7 @@ static AuroraWaterLayer waterLayer{};
 static AuroraTerrainRole terrainRole{};
 static bool twilightRoom{};
 static AuroraEmission emission{};
+static u8 surfaceFamily{};
 static bool wallActive{}, wallValid{};
 static std::vector<d3d9::Draw> wallDraws;
 
@@ -577,6 +578,8 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
     }
   }
   draw.authoredVertexColor = twilightRoom && !terrainCandidate && is_twilight_room_color(draw, g_gxState);
+  if (surfaceFamily && terrainRole == AURORA_TERRAIN_NONE && emission == AURORA_EMISSION_NONE &&
+      accepts_surface_family(draw, g_gxState)) draw.surfaceFamily = surfaceFamily;
   d3d9::capture_fog(draw, g_gxState, gfx::get_render_target_size().x);
   if (wallActive) {
     // Reject the entire group when a neighbour is unavailable or unsafe.
@@ -841,6 +844,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     [[maybe_unused]] const auto role = reader.read<u8>();
 #if defined(AURORA_D3D9)
     terrainRole = static_cast<AuroraTerrainRole>(role);
+#endif
+  } else if (subCmd == GX_AURORA_SURFACE_FAMILY) {
+    [[maybe_unused]] const auto family = reader.read<u8>();
+#if defined(AURORA_D3D9)
+    surfaceFamily = family <= AURORA_SURFACE_STONE ? family : 0;
 #endif
   } else if (subCmd == GX_AURORA_CHARACTER_POSE) {
     const auto tag = reader.read<u8>();

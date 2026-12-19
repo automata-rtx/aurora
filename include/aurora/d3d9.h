@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -49,6 +51,13 @@ enum AuroraEmission {
     AURORA_EMISSION_SKYLIGHT, AURORA_EMISSION_TORCH, AURORA_EMISSION_EMBERS, AURORA_EMISSION_COUNT
 };
 void aurora_d3d9_emission(enum AuroraEmission kind);
+
+// Bracket a reviewed room material. Zero clears the per-shape hint.
+#define GX_AURORA_SURFACE_FAMILY 0x0046
+enum AuroraSurfaceFamily {
+  AURORA_SURFACE_NONE = 0, AURORA_SURFACE_GROUND = 1, AURORA_SURFACE_BARK = 2, AURORA_SURFACE_STONE = 3
+};
+void aurora_d3d9_surface_family(uint8_t family);
 
 // Bracket one ordinary Bulblin body material (eye, skin, suso, bow = 0..3).
 // Copy 26 row-major 3x4 world * inverse-bind matrices. Null ends the scope.

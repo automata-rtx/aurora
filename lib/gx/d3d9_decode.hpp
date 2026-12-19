@@ -12,6 +12,7 @@ struct GXState;
 // Call only for marked room geometry, after decoding and resolving textures.
 void apply_ground_color(d3d9::Draw& draw, const GXState& state, AuroraTerrainRole role) noexcept;
 bool is_terrain_overlay(const d3d9::Draw& draw, const GXState& state) noexcept;
+bool accepts_surface_family(const d3d9::Draw& draw, const GXState& state) noexcept;
 bool is_twilight_room_color(const d3d9::Draw& draw, const GXState& state) noexcept;
 
 // Resolve the live bright endpoint at FIFO consumption. Black is a valid off state, distinct from no match.

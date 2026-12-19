@@ -26,6 +26,7 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <utility>
@@ -103,6 +104,8 @@ bool s_proceduralWater{};
 using MarkMaterial = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DMATERIAL9*);
 MarkMaterial s_setStaticDecal{};
 MarkMaterial s_setVertexColor{};
+using SetSurfaceFamily = HRESULT(WINAPI*)(IDirect3DDevice9*, const D3DMATERIAL9*, DWORD);
+SetSurfaceFamily s_setSurfaceFamily{};
 using SetEmission = HRESULT(WINAPI*)(D3DMATERIAL9*, float);
 SetEmission s_setEmission{};
 SetEmission s_setMaskedEmission{};
@@ -180,6 +183,9 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
     s_setStaticDecal = reinterpret_cast<MarkMaterial>(GetProcAddress(s_module, "DusklightStaticDecalV1"));
     s_setMaskedEmission = reinterpret_cast<SetEmission>(GetProcAddress(s_module, "DusklightSetMaskedEmissionV1"));
     s_setEmission = reinterpret_cast<SetEmission>(GetProcAddress(s_module, "DusklightSetEmissionV1"));
+    const auto* disableFamilies = std::getenv("DUSKLIGHT_DISABLE_SURFACE_FAMILIES");
+    if (s_initializeRemix && (!disableFamilies || std::strcmp(disableFamilies, "1") != 0))
+      s_setSurfaceFamily = reinterpret_cast<SetSurfaceFamily>(GetProcAddress(s_module, "DusklightSurfaceFamilyV1"));
     s_setVertexColor = reinterpret_cast<MarkMaterial>(GetProcAddress(s_module, "DusklightSetVertexColorV1"));
   }
   char path[32768]{};
@@ -1209,6 +1215,10 @@ void replay() noexcept {
                           check(s_setVertexColor(d, &previous), "DusklightSetVertexColorV1");
     const bool emissive = draw.emission != AURORA_EMISSION_NONE && !bound && !decal && !authored &&
                           mark_emission(draw, previous);
+    const bool family = draw.surfaceFamily && s_setSurfaceFamily && !bound && !decal && !authored &&
+                        !emissive && !draw.characterPose &&
+                        check(d->GetMaterial(&previous), "Read surface material") &&
+                        check(s_setSurfaceFamily(d, &previous, draw.surfaceFamily), "DusklightSurfaceFamilyV1");
     if (authored && draw.authoredVertexColor) apply_room_vertex_gain(draw);
     if (blending != bool(draw.palette)) set_blending(bool(draw.palette));
     transform(D3DTS_VIEW, draw.perspective ? view : identity);
@@ -1247,7 +1257,7 @@ void replay() noexcept {
       }
     }
     if (draw.emission == AURORA_EMISSION_EMBERS) d->SetTexture(1, nullptr);
-    if (bound || decal || authored || emissive) check(d->SetMaterial(&previous), "Restore draw material");
+    if (bound || decal || authored || emissive || family) check(d->SetMaterial(&previous), "Restore draw material");
     if (bound) {
       d->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
     }

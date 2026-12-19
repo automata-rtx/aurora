@@ -2653,6 +2653,23 @@ TEST_F(GXFifoTest, CharacterPoseCopiesFullPaletteAndClosesBeforeNextCommand) {
   EXPECT_FLOAT_EQ(g_gxState.renderViewport.width, 1280.f);
 }
 
+TEST_F(GXFifoTest, SurfaceFamilyBracketsShapesAndPreservesNextCommand) {
+  aurora_d3d9_surface_family(AURORA_SURFACE_GROUND);
+  aurora_d3d9_surface_family(AURORA_SURFACE_BARK);
+  aurora_d3d9_surface_family(AURORA_SURFACE_STONE);
+  aurora_d3d9_surface_family(AURORA_SURFACE_NONE);
+  GXSetViewportRender(100.f, 50.f, 1280.f, 720.f, 0.f, 1.f);
+  const auto bytes = capture_fifo();
+  constexpr std::array<u8, 16> expected{
+      GX_AURORA, 0, GX_AURORA_SURFACE_FAMILY, 1, GX_AURORA, 0, GX_AURORA_SURFACE_FAMILY, 2,
+      GX_AURORA, 0, GX_AURORA_SURFACE_FAMILY, 3, GX_AURORA, 0, GX_AURORA_SURFACE_FAMILY, 0};
+  ASSERT_GT(bytes.size(), expected.size());
+  EXPECT_TRUE(std::equal(expected.begin(), expected.end(), bytes.begin()));
+  reset_gx_state();
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.renderViewport.width, 1280.f);
+}
+
 TEST_F(GXFifoTest, SolidEmissionBracketsShapesAndPreservesNextCommand) {
   aurora_d3d9_emission(AURORA_EMISSION_SWITCH);
   aurora_d3d9_emission(AURORA_EMISSION_NONE);

@@ -130,6 +130,7 @@ struct Draw {
   AuroraEmission emission{};
   uint32_t emissionRGB{}; // Live bright endpoint for the marked draw only.
   WaterVariant waterVariant{};
+  uint8_t surfaceFamily{}; // Legacy opaque material hint, never part of the texture or mesh identity.
   uint8_t waterOpacity{}; // K3.a for murk and textured shimmer, alpha bias for additive
   uint8_t waterTintAlpha{}; // Twilight MA06 display coverage, separate from medium density
   uint32_t waterColor{}; // ARGB C1 for murk and additive, K1 for shimmer
