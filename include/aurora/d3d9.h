@@ -1,6 +1,9 @@
 #pragma once
 
 #include <stdint.h>
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -11,6 +14,36 @@ extern "C" {
 enum AuroraSkyList { AURORA_SKY_END, AURORA_SKY_NORMAL, AURORA_SKY_TWILIGHT };
 void aurora_d3d9_set_sky(enum AuroraSkyList list);
 int aurora_d3d9_has_sky_probe(void);
+
+// Window thread, before replay. Colours are normalized game RGBA. sky.a is 1.
+// Skip the original sky only when the receiver accepts this frame's snapshot.
+typedef struct AuroraPhysicalSkyV1 {
+  float sky[4], inner[4], outer[4], top[4], bottom[4], shadow[4];
+  float sun[4], moon[4]; // unit direction toward the body, visibility
+  float weather[4]; // cloud coverage, wind offset X/Z, moon phase
+  float controls[4]; // palette match, intensity, cloud strength, Twilight
+} AuroraPhysicalSkyV1;
+bool aurora_d3d9_has_physical_sky(void);
+bool aurora_d3d9_set_physical_sky(const AuroraPhysicalSkyV1* sky);
+
+// V2 pairs the same sky with the game's current cloud placement. Only the
+// first count quads are read. Empty packet clears the weather cards.
+// V2 weather.xyz holds the separate horizon model flag and two UV offsets.
+// V2 bottom.a carries normalized haze falloff (0..1 maps to 0..200%).
+// Inputs can be reused as soon as we return.
+typedef struct AuroraCloudQuad {
+  float corners[4][3]; // eye-relative rays in UV order 00, 10, 01, 11
+  float color[4]; // normalized sRGB and opacity
+  uint32_t texture; // mask index 0..2
+} AuroraCloudQuad;
+typedef struct AuroraSkyClouds {
+  uint32_t count;
+  float heightOffset; // 0.09 * (eyeY - seaLevel), required even when count is zero
+  uint8_t masks[3][32][64];
+  AuroraCloudQuad quads[600]; // up to 300 placements and their mirrors
+} AuroraSkyClouds;
+bool aurora_d3d9_has_sky_clouds(void);
+bool aurora_d3d9_set_physical_sky_v2(const AuroraPhysicalSkyV1* sky, const AuroraSkyClouds* clouds);
 
 // Request a frame-local SDK fog ticket in FIFO order. Capture GX state for
 // game geometry (including GX_FOG_NONE). Only source-less world geometry

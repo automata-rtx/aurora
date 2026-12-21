@@ -87,6 +87,14 @@ bool s_offscreen{};
 SkyFrame s_sky{};
 using SetTwilightSky = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD);
 SetTwilightSky s_setTwilightSky{};
+static_assert(sizeof(AuroraPhysicalSkyV1) == 160 && offsetof(AuroraPhysicalSkyV1, controls) == 144);
+using SetPhysicalSky = HRESULT(WINAPI*)(IDirect3DDevice9*, const AuroraPhysicalSkyV1*);
+SetPhysicalSky s_setPhysicalSky{};
+static_assert(sizeof(AuroraCloudQuad) == 68 && offsetof(AuroraCloudQuad, texture) == 64);
+static_assert(sizeof(AuroraSkyClouds) == 46952 && offsetof(AuroraSkyClouds, quads) == 6152);
+using SetPhysicalSkyV2 = HRESULT(WINAPI*)(IDirect3DDevice9*, const AuroraPhysicalSkyV1*, const AuroraSkyClouds*);
+SetPhysicalSkyV2 s_setPhysicalSkyV2{};
+bool s_physicalSky{};
 struct SkyBuffers {
   ComPtr<IDirect3DVertexBuffer9> vertices;
   ComPtr<IDirect3DIndexBuffer9> indices;
@@ -259,6 +267,8 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
       s_remix = sdk;
       // The optional frame exports enqueue work on the registered device's command stream.
       s_setTwilightSky = reinterpret_cast<SetTwilightSky>(GetProcAddress(s_module, "DusklightTwilightSkyV1"));
+      s_setPhysicalSky = reinterpret_cast<SetPhysicalSky>(GetProcAddress(s_module, "DusklightPhysicalSkyV1"));
+      s_setPhysicalSkyV2 = reinterpret_cast<SetPhysicalSkyV2>(GetProcAddress(s_module, "DusklightPhysicalSkyV2"));
       s_setBloom = reinterpret_cast<SetBloom>(GetProcAddress(s_module, "DusklightBloomV1"));
       s_setFog = reinterpret_cast<SetFog>(GetProcAddress(s_module, "DusklightFogV1"));
 #ifndef AURORA_REMIX_LIGHT_TEST
@@ -1118,6 +1128,22 @@ void enqueue(Draw&& draw) noexcept {
 bool offscreen() noexcept { return s_offscreen; }
 bool sky() noexcept { return s_sky.inList; }
 bool has_sky_probe() noexcept { return active() && s_initializeRemix; }
+bool has_physical_sky() noexcept { return s_inScene && s_setPhysicalSky; }
+bool set_physical_sky(const AuroraPhysicalSkyV1* sky) noexcept {
+  // Submit on the window thread before replay. S_FALSE requests raster fallback.
+  // Both sides expire the snapshot each frame, so clearing an inactive sky is free.
+  if (!has_physical_sky() || (!sky && !s_physicalSky)) return false;
+  const HRESULT result = s_setPhysicalSky(s_device.Get(), sky);
+  s_physicalSky = check(result, "DusklightPhysicalSkyV1") && result == S_OK && sky;
+  return s_physicalSky;
+}
+bool has_sky_clouds() noexcept { return s_inScene && s_setPhysicalSkyV2; }
+bool set_physical_sky_v2(const AuroraPhysicalSkyV1* sky, const AuroraSkyClouds* clouds) noexcept {
+  if (!has_sky_clouds() || (!sky && !s_physicalSky)) return false;
+  const HRESULT result = s_setPhysicalSkyV2(s_device.Get(), sky, clouds);
+  s_physicalSky = check(result, "DusklightPhysicalSkyV2") && result == S_OK && sky;
+  return s_physicalSky;
+}
 void set_sky(uint8_t list) noexcept { s_sky.select(list); }
 void set_offscreen(bool enabled) noexcept { s_offscreen = enabled; }
 
@@ -1150,6 +1176,7 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
   s_inScene = true;
   begin_fog_frame(s_setFog != nullptr);
   s_sky = {};
+  s_physicalSky = false;
   s_bloom = {};
   s_directionalLights = {};
 #ifdef AURORA_REMIX_LIGHT_TEST
@@ -1164,7 +1191,7 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
 void replay() noexcept {
   finish_fog_trace();
   if (s_inScene && s_setTwilightSky) {
-    check(s_setTwilightSky(s_device.Get(), static_cast<DWORD>(s_sky.mode)), "DusklightTwilightSkyV1");
+    check(s_setTwilightSky(s_device.Get(), static_cast<DWORD>(s_sky.resolve(s_physicalSky))), "DusklightTwilightSkyV1");
   }
   if (s_inScene && s_setFog) check(s_setFog(s_device.Get(), nullptr), "Reset DusklightFogV1");
   // The game resolves bloom late in the GX stream. Replay has the entire frame
@@ -1470,6 +1497,9 @@ void shutdown() noexcept {
   s_lightEnabled = {};
   s_proceduralWater = false;
   s_setTwilightSky = nullptr;
+  s_setPhysicalSky = nullptr;
+  s_setPhysicalSkyV2 = nullptr;
+  s_physicalSky = false;
   s_sky = {};
   s_offscreen = s_inScene = s_reset = false;
   s_indexedBlend = BlendPalette::Disabled;

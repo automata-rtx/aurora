@@ -199,6 +199,10 @@ void end_frame() noexcept;
 bool offscreen() noexcept;
 bool sky() noexcept;
 bool has_sky_probe() noexcept;
+bool has_physical_sky() noexcept;
+bool set_physical_sky(const AuroraPhysicalSkyV1* sky) noexcept;
+bool has_sky_clouds() noexcept;
+bool set_physical_sky_v2(const AuroraPhysicalSkyV1* sky, const AuroraSkyClouds* clouds) noexcept;
 void set_sky(uint8_t list) noexcept;
 
 // The list ends before D3D replay. Keep its frame state even if no colour was drawn.
@@ -214,6 +218,10 @@ struct SkyFrame {
 
   void recordColor() noexcept {
     if (inList && mode == Mode::TwilightEmpty) mode = Mode::Twilight;
+  }
+
+  Mode resolve(bool physicalSky) const noexcept {
+    return physicalSky && mode == Mode::TwilightEmpty ? Mode::Twilight : mode;
   }
 };
 void set_offscreen(bool enabled) noexcept;

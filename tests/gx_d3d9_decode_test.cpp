@@ -24,8 +24,12 @@ TEST(SkyFrame, DistinguishesEmptyTwilightFromNormalAndForgetsLastFrame) {
   frame.select(AURORA_SKY_END);
   frame.recordColor();
   EXPECT_EQ(frame.mode, Mode::TwilightEmpty);
+  EXPECT_EQ(frame.resolve(false), Mode::TwilightEmpty);
+  EXPECT_EQ(frame.resolve(true), Mode::Twilight);
+  EXPECT_EQ(frame.resolve(false), Mode::TwilightEmpty);
   frame = {};
   EXPECT_EQ(frame.mode, Mode::Normal);
+  EXPECT_EQ(frame.resolve(true), Mode::Normal);
   frame.select(AURORA_SKY_NORMAL);
   frame.recordColor();
   EXPECT_EQ(frame.mode, Mode::Normal);

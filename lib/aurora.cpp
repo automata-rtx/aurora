@@ -593,6 +593,22 @@ int aurora_d3d9_has_sky_probe(void) {
   return aurora::d3d9::has_sky_probe();
 }
 
+bool aurora_d3d9_has_physical_sky(void) {
+  return aurora::d3d9::has_physical_sky();
+}
+
+bool aurora_d3d9_set_physical_sky(const AuroraPhysicalSkyV1* sky) {
+  return aurora::d3d9::set_physical_sky(sky);
+}
+
+bool aurora_d3d9_has_sky_clouds(void) {
+  return aurora::d3d9::has_sky_clouds();
+}
+
+bool aurora_d3d9_set_physical_sky_v2(const AuroraPhysicalSkyV1* sky, const AuroraSkyClouds* clouds) {
+  return aurora::d3d9::set_physical_sky_v2(sky, clouds);
+}
+
 int aurora_d3d9_has_local_lights(void) {
   return aurora::d3d9::has_local_lights();
 }
@@ -624,6 +640,10 @@ void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z,
 #else
 int aurora_d3d9_has_character_pose(void) { return 0; }
 int aurora_d3d9_has_sky_probe(void) { return 0; }
+bool aurora_d3d9_has_physical_sky(void) { return false; }
+bool aurora_d3d9_set_physical_sky(const AuroraPhysicalSkyV1*) { return false; }
+bool aurora_d3d9_has_sky_clouds(void) { return false; }
+bool aurora_d3d9_set_physical_sky_v2(const AuroraPhysicalSkyV1*, const AuroraSkyClouds*) { return false; }
 int aurora_d3d9_has_local_lights(void) { return 0; }
 int aurora_d3d9_has_grass(void) { return 0; }
 int aurora_d3d9_queue_grass(const unsigned char*, unsigned, int, int, const AuroraGrassMesh*, unsigned,
