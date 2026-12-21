@@ -11,8 +11,10 @@
 #include "regs.hpp"
 #include "shader_info.hpp"
 #include "texture.hpp"
-#if defined(AURORA_D3D9)
+#if defined(AURORA_D3D9) || defined(AURORA_TEST_D3D9_FOG)
 #include "../d3d9/fog.hpp"
+#endif
+#if defined(AURORA_D3D9)
 #include "../d3d9/water.hpp"
 #include "d3d9_decode.hpp"
 #include "wall_normals.hpp"
@@ -820,6 +822,15 @@ void handle_aurora(ByteReader& reader) noexcept {
     [[maybe_unused]] const auto list = reader.read<u8>();
 #if defined(AURORA_D3D9)
     if (d3d9::active()) d3d9::set_sky(list);
+#endif
+  } else if (subCmd == GX_AURORA_SDK_FOG) {
+    [[maybe_unused]] const auto ticket = reader.read<u32>();
+    const bool useEnvironment = reader.read<u8>() != 0;
+    AuroraEnvironmentFog environment{};
+    if (useEnvironment) std::memcpy(&environment, reader.take(sizeof(environment)).data(), sizeof(environment));
+#if defined(AURORA_D3D9) || defined(AURORA_TEST_D3D9_FOG)
+    d3d9::capture_sdk_fog(ticket, g_gxState, gfx::get_render_target_size().x,
+                          useEnvironment ? &environment : nullptr);
 #endif
   } else if (subCmd == GX_AURORA_FOG_LABEL) {
 #if defined(AURORA_D3D9)

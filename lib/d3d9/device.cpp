@@ -34,6 +34,9 @@
 #ifdef AURORA_REMIX_LIGHT_TEST
 #include "../../tests/remix_light_test.hpp"
 #elif defined(AURORA_REMIX_SDK)
+#include "../gfx/dds_io.hpp"
+#include "../io.hpp"
+#include "grass.hpp"
 #include "local_lights.hpp"
 #include "twilight_lights.hpp"
 #endif
@@ -122,6 +125,32 @@ RemixLightTest s_lightTest;
 #elif defined(AURORA_REMIX_SDK)
 LocalLights s_localLights;
 TwilightLights s_twilightLights;
+Grass s_grass;
+DrawInstanceFogV1 s_drawInstanceFog{};
+
+// The public SDK streams textures by filename, even after CreateTextureFromFile
+// returns. Cache a single versioned DDS beside the other local game caches.
+std::filesystem::path grass_texture(const unsigned char* bytes) {
+  if (!bytes || !g_config.cachePath || !*g_config.cachePath) return {};
+  const auto decoded = gfx::convert_texture(GX_TF_RGB5A3, 32, 32, 1, {bytes, 2048});
+  if (decoded.data.size() != 32 * 32 * 4) return {};
+  // Match GX repeat U / clamp V with Remix's repeating sampler.
+  std::array<uint8_t, 32 * 64 * 4> pixels;
+  for (unsigned row = 0; row < 64; ++row)
+    std::memcpy(pixels.data() + row * 128, decoded.data.data() + std::min(row, 31u) * 128, 128);
+  for (unsigned i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
+  const auto dds = gfx::dds::encode_rgba8_dds(32, 64, {pixels.data(), pixels.size()});
+  const auto path = io::fs_path_from_string(g_config.cachePath) / "kusa-blades-v1.dds";
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  if (ec || !dds.size()) return {};
+  if (std::filesystem::file_size(path, ec) == dds.size()) {
+    if (auto contents = io::read_file(path); contents && contents->size() == dds.size() &&
+        !std::memcmp(contents->data(), dds.data(), dds.size())) return path;
+  }
+  if (!io::write_file_atomic(path, {dds.data(), dds.size()})) return {};
+  return path;
+}
 #endif
 ComPtr<IDirect3D9Ex> s_api;
 ComPtr<IDirect3DDevice9Ex> s_device;
@@ -232,6 +261,9 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
       s_setTwilightSky = reinterpret_cast<SetTwilightSky>(GetProcAddress(s_module, "DusklightTwilightSkyV1"));
       s_setBloom = reinterpret_cast<SetBloom>(GetProcAddress(s_module, "DusklightBloomV1"));
       s_setFog = reinterpret_cast<SetFog>(GetProcAddress(s_module, "DusklightFogV1"));
+#ifndef AURORA_REMIX_LIGHT_TEST
+      s_drawInstanceFog = reinterpret_cast<DrawInstanceFogV1>(GetProcAddress(s_module, "DusklightDrawInstanceFogV1"));
+#endif
       s_bulblinEnabled = reinterpret_cast<BulblinEnabled>(GetProcAddress(s_module, "DusklightBulblinEnabledV1"));
       if (s_bulblinEnabled)
         s_setBulblin = reinterpret_cast<SetBulblin>(GetProcAddress(s_module, "DusklightBulblinV1"));
@@ -819,11 +851,13 @@ bool set_material(const Draw& draw, const WaterSurface* surface, D3DMATERIAL9& p
   d->SetTextureStageState(0, D3DTSS_COLORARG2, ramp ? D3DTA_TFACTOR : mask);
   const bool modulate = input == TintInput::RasterColor || (image && input != TintInput::Constant && !draw.rasterColorOnly);
   d->SetTextureStageState(0, D3DTSS_COLOROP, ramp ? D3DTOP_LERP : modulate ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
-  d->SetTextureStageState(0, D3DTSS_ALPHAARG1, draw.textureAlphaFactor ? D3DTA_TFACTOR : D3DTA_DIFFUSE);
+  const bool textureAlphaOnly = image && draw.textureAlphaOnly;
+  const DWORD alphaSource = draw.textureAlphaFactor ? D3DTA_TFACTOR : D3DTA_DIFFUSE;
+  d->SetTextureStageState(0, D3DTSS_ALPHAARG1, textureAlphaOnly ? D3DTA_TEXTURE : alphaSource);
   const auto* shade = draw.secondary ? draw.secondary->shade.get() : nullptr;
   // Shaded highlights output KONST alpha independently of all three images.
-  d->SetTextureStageState(0, D3DTSS_ALPHAOP,
-                          image && !shade && !draw.rasterAlphaOnly ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
+  const bool modulateAlpha = image && !shade && !draw.rasterAlphaOnly && !textureAlphaOnly;
+  d->SetTextureStageState(0, D3DTSS_ALPHAOP, modulateAlpha ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
   if (has_modifier(draw)) {
     const auto scale = tint->diffuseScale;
     d->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
@@ -842,7 +876,45 @@ bool set_material(const Draw& draw, const WaterSurface* surface, D3DMATERIAL9& p
   if (image) {
     set_sampler(0, draw.base);
   }
-  if (draw.secondary && draw.secondary->coverageMasks) {
+  if (draw.secondary && draw.secondary->uiMask) {
+    auto* mask = texture_for(draw.secondary->stage.texture);
+    if (!image || !mask) return false;
+    d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    d->SetTexture(1, mask);
+    set_sampler(1, draw.secondary->stage);
+    d->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+    d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    d->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+    d->SetTextureStageState(1, D3DTSS_ALPHAARG2, D3DTA_TEXTURE);
+    d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+  } else if (draw.secondary && draw.secondary->uiGlow) {
+    const auto& glow = *draw.secondary->uiGlow;
+    auto* layer = texture_for(shade->stage.texture);
+    auto* mask = texture_for(draw.secondary->stage.texture);
+    if (!image || !layer || !mask) return false;
+    d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    // Nested RGB interpolation. Only the final texture contributes opacity.
+    for (DWORD i = 1; i <= 2; ++i) {
+      d->SetTexture(i, i == 1 ? layer : mask);
+      set_sampler(i, i == 1 ? shade->stage : draw.secondary->stage);
+      d->SetTextureStageState(i, D3DTSS_TEXCOORDINDEX, i - 1);
+      d->SetTextureStageState(i, D3DTSS_CONSTANT, DWORD(i == 1 ? glow.firstWeight : glow.secondWeight) << 24);
+      d->SetTextureStageState(i, D3DTSS_COLORARG0, D3DTA_CONSTANT | D3DTA_ALPHAREPLICATE);
+      d->SetTextureStageState(i, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+      d->SetTextureStageState(i, D3DTSS_COLORARG2, D3DTA_CURRENT);
+      d->SetTextureStageState(i, D3DTSS_COLOROP, D3DTOP_LERP);
+      d->SetTextureStageState(i, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+      d->SetTextureStageState(i, D3DTSS_ALPHAARG2, D3DTA_TEXTURE);
+      d->SetTextureStageState(i, D3DTSS_ALPHAOP, i == 1 ? D3DTOP_SELECTARG1 : D3DTOP_MODULATE);
+    }
+    d->SetTextureStageState(3, D3DTSS_CONSTANT, glow.tint);
+    d->SetTextureStageState(3, D3DTSS_COLORARG1, D3DTA_CONSTANT);
+    d->SetTextureStageState(3, D3DTSS_COLORARG2, D3DTA_CURRENT);
+    d->SetTextureStageState(3, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    d->SetTextureStageState(3, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+    d->SetTextureStageState(3, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+  } else if (draw.secondary && draw.secondary->coverageMasks) {
     // Stage zero supplies RGB + C0 and A0. Never draw an unmasked rectangle.
     auto* maskImage = texture_for(shade->stage.texture);
     auto* phaseImage = texture_for(draw.secondary->stage.texture);
@@ -969,6 +1041,27 @@ void set_water_ripples(int strength, int size, int smoothing) noexcept {
   s_rippleSettings = {std::clamp(strength, 0, 300), std::clamp(smoothing, 0, 100)};
   s_rippleScale = 100.f / std::clamp(size, 25, 400);
 }
+bool has_grass() noexcept {
+#if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
+  return s_inScene && s_grass.available() && Grass::supported(s_remix);
+#else
+  return false;
+#endif
+}
+
+bool queue_grass(const unsigned char* rgb5a3, unsigned quality, bool scattering, bool cut,
+                 const AuroraGrassMesh* meshes, unsigned variants, const float* world, unsigned count) noexcept {
+#if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
+  if (!has_grass()) return false;
+  std::filesystem::path path;
+  if (s_grass.needs_texture()) path = grass_texture(rgb5a3);
+  if (s_grass.queue(s_remix, path.empty() ? nullptr : path.c_str(), quality, scattering, cut,
+                    meshes, variants, world, count, s_drawInstanceFog ? aurora_d3d9_capture_sdk_fog() : 0)) return true;
+  if (!s_grass.available()) Log.warn("Remix grass setup failed, using indexed DX9 grass");
+#endif
+  return false;
+}
+
 bool has_local_lights() noexcept {
 #if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
   return active() && LocalLights::supported(s_remix);
@@ -1063,6 +1156,7 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
   s_lightTest.begin(s_remix);
 #elif defined(AURORA_REMIX_SDK)
   s_twilightLights.begin_frame();
+  s_grass.begin_frame();
 #endif
   return true;
 }
@@ -1163,6 +1257,15 @@ void replay() noexcept {
     check(s_setBulblin(d, 0, 0, nullptr), "Clear DusklightBulblinV1");
     currentPose = 0;
   };
+#if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
+  // The first world draw establishes the camera. Queue before HUD injection.
+  bool grassPending = true;
+  const auto replayGrass = [&] {
+    if (!s_grass.replay(s_remix, s_drawInstanceFog, sdk_fog_data))
+      Log.warn("Remix grass submission failed, using DX9 next frame");
+    grassPending = false;
+  };
+#endif
   for (auto& draw : s_draws) {
     const auto* surface = nextSurface != surfaces.end() && nextSurface->draw == &draw ? &*nextSurface++ : nullptr;
     if (surface && surface->skip) continue;
@@ -1256,6 +1359,9 @@ void replay() noexcept {
         submit(draw.vertices.data(), sizeof(Vertex), static_cast<UINT>(count), 0, indexCount);
       }
     }
+#if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
+    if (grassPending && draw.perspective && !draw.sky) replayGrass();
+#endif
     if (draw.emission == AURORA_EMISSION_EMBERS) d->SetTexture(1, nullptr);
     if (bound || decal || authored || emissive || family) check(d->SetMaterial(&previous), "Restore draw material");
     if (bound) {
@@ -1269,6 +1375,7 @@ void replay() noexcept {
     } else if (draw.water != WaterRole::None) {
       clear_water(draw);
     } else if (draw.secondary) {
+      if (draw.secondary->uiGlow) disable_stage(3);
       if (draw.secondary->groundBlend) d->SetTextureStageState(1, D3DTSS_CONSTANT, 0);
       const DWORD last = draw.secondary->shade || draw.secondary->cloud || has_modifier(draw) ? 2 : 1;
       for (DWORD index = 1; index <= last; ++index) {
@@ -1282,6 +1389,9 @@ void replay() noexcept {
     }
   }
   if (currentPose) clearPose();
+#if defined(AURORA_REMIX_SDK) && !defined(AURORA_REMIX_LIGHT_TEST)
+  if (grassPending) replayGrass();
+#endif
   if (currentFog) check(s_setFog(d, nullptr), "Clear DusklightFogV1");
   if (blending) set_blending(false);
   d->SetFVF(vertexFormat | D3DFVF_TEX1);
@@ -1319,6 +1429,8 @@ void shutdown() noexcept {
 #ifdef AURORA_REMIX_LIGHT_TEST
   s_lightTest.shutdown(s_remix);
 #elif defined(AURORA_REMIX_SDK)
+  s_grass.shutdown(s_remix);
+  s_drawInstanceFog = nullptr;
   const auto lightResult = s_localLights.shutdown(s_remix);
   const auto twilightResult = s_twilightLights.shutdown(s_remix);
   if (twilightResult != REMIXAPI_ERROR_CODE_SUCCESS) {

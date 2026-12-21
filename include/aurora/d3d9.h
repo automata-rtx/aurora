@@ -12,6 +12,34 @@ enum AuroraSkyList { AURORA_SKY_END, AURORA_SKY_NORMAL, AURORA_SKY_TWILIGHT };
 void aurora_d3d9_set_sky(enum AuroraSkyList list);
 int aurora_d3d9_has_sky_probe(void);
 
+// Request a frame-local SDK fog ticket in FIFO order. Capture GX state for
+// game geometry (including GX_FOG_NONE). Only source-less world geometry
+// may explicitly request the environment instead. Ticket zero leaves fog off.
+#define GX_AURORA_SDK_FOG 0x0047
+typedef struct AuroraEnvironmentFog {
+  float startZ, endZ;
+  uint32_t rgb; // 0x00RRGGBB
+  uint16_t rangeEnabled, center, k[10];
+} AuroraEnvironmentFog;
+uint32_t aurora_d3d9_capture_sdk_fog(void);
+uint32_t aurora_d3d9_capture_environment_fog(const AuroraEnvironmentFog* environment);
+
+// Kusa templates are immutable per quality (1 original, 2 medium, 3 high),
+// cut state and variant. Supply the shared 32x32 RGB5A3 texture and one
+// interpolated row-major 3x4 world transform per clump. Zero means draw via GX.
+typedef struct AuroraGrassVertex {
+  float x, y, z, nx, ny, nz, u, v;
+} AuroraGrassVertex;
+typedef struct AuroraGrassMesh {
+  const AuroraGrassVertex* vertices;
+  unsigned vertexCount;
+  const unsigned* indices;
+  unsigned indexCount;
+} AuroraGrassMesh;
+int aurora_d3d9_has_grass(void);
+int aurora_d3d9_queue_grass(const unsigned char* rgb5a3, unsigned quality, int scattering, int cut,
+                            const AuroraGrassMesh* meshes, unsigned variants, const float* world, unsigned count);
+
 // Optional association between surface and companion draws in one frame.
 // The opaque instance token is never dereferenced or used as a replacement key.
 #define GX_AURORA_WATER_GROUP 0x003C

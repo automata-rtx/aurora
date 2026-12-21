@@ -400,12 +400,13 @@ struct Material {
   u32 channel = 0;
   u32 vertexMask = 0;
   u32 constant = 0xffffffff;
+  bool rasterAlpha = false;
 
   void select(const GXState& state, GXTexMapID& map) {
     map = GX_TEXMAP_NULL;
     bool sampledRGB = false;
     bool rasterRGB = state.numTevStages == 0;
-    bool rasterAlpha = rasterRGB;
+    rasterAlpha = rasterRGB;
     for (u32 i = 0; i < state.numTevStages; ++i) {
       const auto& stage = state.tevStages[i];
       const auto& c = stage.colorPass;
@@ -545,6 +546,88 @@ struct TexGen {
 bool unit_add(const TevStage& stage) {
   return simple_add(stage.colorOp) && stage.colorOp.scale == GX_CS_SCALE_1 &&
          simple_add(stage.alphaOp) && stage.alphaOp.scale == GX_CS_SCALE_1;
+}
+
+// J2D intensity textures can supply RGB alone. Keep the pane fade even
+// when TEV takes opacity from a register instead of the texture.
+u32 ui_opacity(d3d9::Draw& draw, const GXState& state) {
+  const auto& first = state.tevStages[0];
+  auto raster = [&](const TevStage& stage) {
+    return stage.tevSwapRas < MaxTevSwap && state.tevSwapTable[stage.tevSwapRas].alpha == GX_CH_ALPHA;
+  };
+  if (state.numTevStages == 1 && unit_add(first) && raster(first) &&
+      first.alphaPass == AlphaPass{GX_CA_RASA, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO}) {
+    draw.rasterAlphaOnly = true;
+  } else if (state.numTevStages == 2 && unit_add(first) && first.alphaOp.clamp &&
+             first.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_A1}) {
+    const auto& tail = state.tevStages[1];
+    if (unit_add(tail) && raster(tail) &&
+        tail.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_RASA, GX_CA_APREV, GX_CA_ZERO}) {
+      draw.rasterAlphaOnly = true;
+      return material_color(state.colorRegs[GX_TEVREG1]) >> 24;
+    }
+  }
+  return 255;
+}
+
+// Match the combiner, independent of asset identity or menu location.
+void ui_layers(d3d9::Draw& draw, const GXState& state, const Layout& layout, const TexGen& baseGen, TexGen& secondGen) {
+  const auto& a = state.tevStages[0];
+  if (!unit_add(a) || !plain_sample(state, a)) return;
+  if (state.numTevStages == 1 && a.tevSwapRas < MaxTevSwap && state.tevSwapTable[a.tevSwapRas].alpha == GX_CH_ALPHA &&
+      a.colorPass == ColorPass{GX_CC_C0, GX_CC_C0, GX_CC_C0, GX_CC_ZERO} &&
+      a.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO}) {
+    draw.tint = d3d9::TextureTint{0, *constant_rgb(state, a, GX_CC_C0), 0, 0, d3d9::TintInput::Constant};
+    return;
+  }
+  if (state.numTevStages != 2 && state.numTevStages != 4) return;
+  const auto& b = state.tevStages[1];
+  if (!unit_add(b) || b.tevSwapRas >= MaxTevSwap || state.tevSwapTable[b.tevSwapRas]) return;
+  if (state.numTevStages == 2 && !state.numIndStages &&
+      a.colorPass == ColorPass{GX_CC_C0, GX_CC_C1, GX_CC_TEXC, GX_CC_ZERO} &&
+      a.alphaPass == AlphaPass{GX_CA_A0, GX_CA_TEXA, GX_CA_TEXA, GX_CA_ZERO} &&
+      state.colorRegs[GX_TEVREG0].w() == 0.f &&
+      b.colorPass == ColorPass{GX_CC_ZERO, GX_CC_RASC, GX_CC_C0, GX_CC_ZERO} &&
+      b.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_TEXA, GX_CA_APREV, GX_CA_ZERO} &&
+      b.texMapId < GX_MAX_TEXMAP && b.texCoordId < GX_MAX_TEXCOORD &&
+      b.tevSwapTex < MaxTevSwap && state.tevSwapTable[b.tevSwapTex].alpha == GX_CH_ALPHA) {
+    // The second stage discards PREV.rgb. Only the squared alpha survives.
+    draw.tint = d3d9::TextureTint{0, *constant_rgb(state, b, GX_CC_C0), 0, 0, d3d9::TintInput::RasterColor};
+    draw.secondary = std::make_unique<d3d9::SecondaryTexture>();
+    draw.secondary->uiMask = true;
+    draw.secondary->map = b.texMapId;
+    secondGen.setup(draw.secondary->stage, state, layout, b.texCoordId);
+    return;
+  }
+  if (state.numTevStages != 4 || !plain_sample(state, b)) return;
+  const auto& mask = state.tevStages[2];
+  const auto& tint = state.tevStages[3];
+  constexpr AlphaPass keep{GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV};
+  if (!unit_add(mask) || !unit_add(tint) ||
+      a.colorPass != ColorPass{GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_TEXC} ||
+      b.colorPass != ColorPass{GX_CC_CPREV, GX_CC_TEXC, GX_CC_A0, GX_CC_ZERO} ||
+      mask.colorPass != ColorPass{GX_CC_CPREV, GX_CC_TEXC, GX_CC_A1, GX_CC_ZERO} ||
+      mask.alphaPass != AlphaPass{GX_CA_ZERO, GX_CA_RASA, GX_CA_TEXA, GX_CA_ZERO} ||
+      tint.colorPass != ColorPass{GX_CC_ZERO, GX_CC_KONST, GX_CC_CPREV, GX_CC_ZERO} || tint.alphaPass != keep ||
+      mask.texMapId >= GX_MAX_TEXMAP || mask.texCoordId >= GX_MAX_TEXCOORD ||
+      mask.tevSwapTex >= MaxTevSwap || state.tevSwapTable[mask.tevSwapTex] ||
+      mask.tevSwapRas >= MaxTevSwap || state.tevSwapTable[mask.tevSwapRas]) return;
+  // The scrolling layers share raw UVs but have separate matrices. Use
+  // the mask's direct UVs, omitting its indirect distortion on DX9.
+  const auto rgb = constant_rgb(state, tint, GX_CC_KONST);
+  TexGen layerGen;
+  d3d9::TextureStage layer;
+  layerGen.setup(layer, state, layout, b.texCoordId);
+  if (!rgb || !baseGen.separate || !layerGen.separate || baseGen.config.src != layerGen.config.src) return;
+  auto weight = [&](GXTevRegID reg) { return static_cast<u8>(std::lround(state.colorRegs[reg].w() * 255.f)); };
+  draw.secondary = std::make_unique<d3d9::SecondaryTexture>();
+  auto& layers = *draw.secondary;
+  layers.uiGlow = d3d9::UiGlow{*rgb, weight(GX_TEVREG0), weight(GX_TEVREG1)};
+  layers.shade = std::make_unique<d3d9::ShadeMask>();
+  layers.shade->stage = std::move(layer);
+  layers.shade->map = b.texMapId;
+  layers.map = mask.texMapId;
+  secondGen.setup(layers.stage, state, layout, mask.texCoordId);
 }
 
 // Outdoor ground combines TEX0 * RASA + TEX2 * (1 - RASA) in PREV.
@@ -1057,7 +1140,9 @@ void alpha_test(d3d9::Draw& draw, const AlphaCompare& test) {
   }
 }
 
-void raster_state(d3d9::Draw& draw, const GXState& state) {
+} // namespace
+
+void set_d3d9_projection(d3d9::Draw& draw, const GXState& state) noexcept {
   std::memcpy(draw.projection.data(), &state.proj, sizeof(state.proj));
   // GX clip depth is [-w,0]. Match shader_info.cpp's forward-Z branch.
   for (u32 i = 0; i < 4; ++i) {
@@ -1071,6 +1156,11 @@ void raster_state(d3d9::Draw& draw, const GXState& state) {
   draw.height = vp.height;
   draw.minZ = vp.znear;
   draw.maxZ = vp.zfar;
+}
+
+namespace {
+void raster_state(d3d9::Draw& draw, const GXState& state) {
+  set_d3d9_projection(draw, state);
   const auto& sc = state.renderScissor;
   draw.scissorX = sc.x;
   draw.scissorY = sc.y;
@@ -1360,7 +1450,10 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
   if (!sky && !draw.tint) draw.tint = blended_tint(state, map);
   if (!sky && !draw.tint) coverage_mask(draw, state, map);
   draw.textureAlphaFactor = texture_alpha_factor(state, map);
-  const auto alphaScale = sky && state.numTevStages == 1 ? sky_material(draw, material, state) : 255u;
+  const bool texturedUi = !draw.perspective && !sky && map != GX_TEXMAP_NULL;
+  u32 alphaScale = 255;
+  if (sky && state.numTevStages == 1) alphaScale = sky_material(draw, material, state);
+  if (texturedUi) alphaScale = ui_opacity(draw, state);
   if (draw.rasterAlphaOnly) draw.textureAlphaFactor.reset();
   TexGen texgen;
   texgen.setup(draw.base, state, layout, material.coord);
@@ -1400,6 +1493,7 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
   }
 
   TexGen secondGen;
+  if (texturedUi) ui_layers(draw, state, layout, texgen, secondGen);
   if (particle_ramp(draw, state, map, texgen)) {
     draw.particle->vertices.reserve(vertexCount);
   } else if (water_material(draw, state, map, layout, texgen, secondGen)) {
@@ -1417,6 +1511,19 @@ bool decode_d3d9_draw(d3d9::Draw& draw, GXTexMapID& map, const GXState& state, G
     draw.secondary->map = add.texMapId;
     draw.secondary->rgb = *rgb;
     secondGen.setup(draw.secondary->stage, state, layout, add.texCoordId);
+  }
+  // TEV can use raster alpha as an intermediate for RGB (e.g. blade shine).
+  // Like shader.cpp, take final alpha from the last stage's output, even when
+  // it overwrites a signed register other than PREV. Keep vertex data intact.
+  if (material.rasterAlpha && state.numTevStages > 1 && !sky && !draw.particle && !draw.secondary &&
+      draw.water == d3d9::WaterRole::None && !draw.rasterAlphaOnly && !draw.textureAlphaFactor) {
+    const auto& last = state.tevStages[state.numTevStages - 1];
+    const auto& op = last.alphaOp;
+    draw.textureAlphaOnly =
+        last.texMapId == map && last.texCoordId == material.coord && plain_sample(state, last) &&
+        op.op == GX_TEV_ADD && op.bias == GX_TB_ZERO && op.scale == GX_CS_SCALE_1 &&
+        (last.alphaPass == AlphaPass{GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA} ||
+         last.alphaPass == AlphaPass{GX_CA_TEXA, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO});
   }
   if (draw.palette) {
     draw.palette->vertices.reserve(vertexCount);

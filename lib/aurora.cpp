@@ -597,6 +597,13 @@ int aurora_d3d9_has_local_lights(void) {
   return aurora::d3d9::has_local_lights();
 }
 
+int aurora_d3d9_has_grass(void) { return aurora::d3d9::has_grass(); }
+
+int aurora_d3d9_queue_grass(const unsigned char* rgb5a3, unsigned quality, int scattering, int cut,
+                            const AuroraGrassMesh* meshes, unsigned variants, const float* world, unsigned count) {
+  return aurora::d3d9::queue_grass(rgb5a3, quality, scattering != 0, cut != 0, meshes, variants, world, count);
+}
+
 int aurora_d3d9_has_twilight_lights(void) {
   return aurora::d3d9::has_twilight_lights();
 }
@@ -618,6 +625,9 @@ void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z,
 int aurora_d3d9_has_character_pose(void) { return 0; }
 int aurora_d3d9_has_sky_probe(void) { return 0; }
 int aurora_d3d9_has_local_lights(void) { return 0; }
+int aurora_d3d9_has_grass(void) { return 0; }
+int aurora_d3d9_queue_grass(const unsigned char*, unsigned, int, int, const AuroraGrassMesh*, unsigned,
+                            const float*, unsigned) { return 0; }
 int aurora_d3d9_has_twilight_lights(void) { return 0; }
 void aurora_d3d9_set_twilight_light(unsigned, const AuroraTwilightLight*) {}
 void aurora_d3d9_set_local_lights(const AuroraLocalLight*, unsigned) {}

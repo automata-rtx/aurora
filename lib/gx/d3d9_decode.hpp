@@ -8,6 +8,7 @@
 
 namespace aurora::gx {
 struct GXState;
+void set_d3d9_projection(d3d9::Draw& draw, const GXState& state) noexcept;
 
 // Call only for marked room geometry, after decoding and resolving textures.
 void apply_ground_color(d3d9::Draw& draw, const GXState& state, AuroraTerrainRole role) noexcept;

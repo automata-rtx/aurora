@@ -93,6 +93,52 @@ TEST_F(GXFifoTest, Fog_FinalRegistersSurviveDecodeAndViewportAdjustment) {
   d3d9::finish_fog_trace();
 }
 
+TEST_F(GXFifoTest, Fog_SdkTicketsRespectPacketStateAndExplicitEnvironment) {
+  auto& state = gxState();
+  state.projType = GX_PERSPECTIVE;
+  state.proj.m2 = {0, 0, -10.f / 159990.f, -1600000.f / 159990.f};
+  state.proj.m3 = {0, 0, -1, 0};
+  state.logicalViewport = state.renderViewport = {0, 0, 640, 480, 0, 1};
+  d3d9::begin_fog_frame(true);
+  GXSetFog(GX_FOG_PERSP_LIN, 3000.f, 6000.f, 10.f, 160000.f, {155, 115, 141, 255});
+  const auto first = aurora_d3d9_capture_sdk_fog();
+  const auto inherited = aurora_d3d9_capture_sdk_fog();
+  GXSetFog(GX_FOG_NONE, 0, 1, 1, 2, {0, 0, 0, 255});
+  const auto disabled = aurora_d3d9_capture_sdk_fog();
+  AuroraEnvironmentFog profile{-3000.f, 60000.f, 0xb67858, 1, 320, {260,260,270,280,290,300,310,320,330,340}};
+  const auto environment = aurora_d3d9_capture_environment_fog(&profile);
+  profile.endZ = profile.startZ;
+  const auto invalid = aurora_d3d9_capture_environment_fog(&profile);
+  const auto stillDisabled = aurora_d3d9_capture_sdk_fog();
+  GXSetFog(GX_FOG_PERSP_LIN, 9000.f, 60000.f, 10.f, 160000.f, {158, 120, 160, 255});
+  const auto second = aurora_d3d9_capture_sdk_fog();
+  EXPECT_EQ(d3d9::sdk_fog_data(first), nullptr);
+  decode_fifo(capture_fifo());
+  ASSERT_NE(d3d9::sdk_fog_data(first), nullptr);
+  EXPECT_EQ(d3d9::sdk_fog_data(first)->rgb, 0x9b738du);
+  EXPECT_EQ(d3d9::sdk_fog_data(first), d3d9::sdk_fog_data(inherited));
+  EXPECT_EQ(d3d9::sdk_fog_data(disabled), nullptr);
+  EXPECT_EQ(d3d9::sdk_fog_data(stillDisabled), nullptr);
+  EXPECT_EQ(d3d9::sdk_fog_data(invalid), nullptr);
+  EXPECT_EQ(d3d9::sdk_fog_data(0), nullptr);
+  const auto* env = d3d9::sdk_fog_data(environment);
+  ASSERT_NE(env, nullptr);
+  EXPECT_EQ(env->rgb, 0xb67858u);
+  EXPECT_FLOAT_EQ(env->xScale, 2.f);
+  EXPECT_FLOAT_EQ(env->xBias, -1.f);
+  EXPECT_FLOAT_EQ(env->k[2], 280.f / 64.f);
+  EXPECT_NEAR(env->a * 28500.f / (env->bMinusP * 28500.f + env->negQ) - env->c, .5f, 1e-6f);
+  ASSERT_NE(d3d9::sdk_fog_data(second), nullptr);
+  EXPECT_EQ(d3d9::sdk_fog_data(second)->rgb, 0x9e78a0u);
+  d3d9::begin_fog_frame(true);
+  EXPECT_EQ(d3d9::sdk_fog_data(second), nullptr);
+  state.projType = GX_ORTHOGRAPHIC;
+  const auto ortho = aurora_d3d9_capture_sdk_fog();
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(d3d9::sdk_fog_data(ortho), nullptr);
+  d3d9::begin_fog_frame(false);
+}
+
 TEST_F(D3D9Decode, Fog_SnapshotsAndDeduplicatesOnlyEligibleDrawsWithinFrame) {
   state.projType = GX_PERSPECTIVE;
   state.proj.m2 = {0, 0, -0.01f, -1.f};
@@ -489,6 +535,112 @@ TEST_F(D3D9Decode, PerVertexTexgenReadsIndependentNbtIndices) {
   EXPECT_FALSE(decode(bytes));
 }
 
+TEST_F(D3D9Decode, UiIntensityDoesNotPunchHolesInOpaqueOrFadingPanes) {
+  state.projType = GX_ORTHOGRAPHIC;
+  set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
+  const std::vector<u8> data{0, 0, 255, 255, 255, 128, 1, 0, 255, 255, 255, 255, 0, 1, 255, 255, 255, 0};
+  state.numTevStages = 1;
+  auto& a = state.tevStages[0];
+  a.texMapId = GX_TEXMAP0;
+  a.texCoordId = GX_TEXCOORD0;
+  a.colorPass = {GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO};
+  a.alphaPass = {GX_CA_RASA, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO};
+  ASSERT_TRUE(decode(data));
+  EXPECT_TRUE(draw.rasterAlphaOnly);
+  EXPECT_EQ(draw.vertices[0].color >> 24, 128u);
+
+  state.numTevStages = 2;
+  state.colorRegs[GX_TEVREG1] = {1, 1, 1, 0.5f};
+  a.colorPass = {GX_CC_C0, GX_CC_C1, GX_CC_TEXC, GX_CC_ZERO};
+  a.alphaPass = {GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_A1};
+  auto& b = state.tevStages[1];
+  b.colorPass = {GX_CC_ZERO, GX_CC_RASC, GX_CC_CPREV, GX_CC_ZERO};
+  b.alphaPass = {GX_CA_ZERO, GX_CA_RASA, GX_CA_APREV, GX_CA_ZERO};
+  ASSERT_TRUE(decode(data));
+  EXPECT_TRUE(draw.rasterAlphaOnly);
+  EXPECT_EQ(draw.vertices[0].color >> 24, 64u);
+  EXPECT_EQ(draw.vertices[1].color >> 24, 128u);
+  EXPECT_EQ(draw.vertices[2].color >> 24, 0u);
+  state.projType = GX_PERSPECTIVE;
+  ASSERT_TRUE(decode(data));
+  EXPECT_FALSE(draw.rasterAlphaOnly);
+  state.projType = GX_ORTHOGRAPHIC;
+  a.alphaPass = {GX_CA_A0, GX_CA_A1, GX_CA_TEXA, GX_CA_ZERO};
+  ASSERT_TRUE(decode(data));
+  EXPECT_FALSE(draw.rasterAlphaOnly);
+}
+
+TEST_F(D3D9Decode, UiCursorKeepsShadowTintAndIndependentCornerMask) {
+  state.projType = GX_ORTHOGRAPHIC;
+  state.numTevStages = 1;
+  auto& a = state.tevStages[0];
+  a.texMapId = GX_TEXMAP0;
+  a.texCoordId = GX_TEXCOORD0;
+  a.colorPass = {GX_CC_C0, GX_CC_C0, GX_CC_C0, GX_CC_ZERO};
+  a.alphaPass = {GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  ASSERT_TRUE(draw.tint);
+  EXPECT_EQ(draw.tint->input, d3d9::TintInput::Constant);
+  EXPECT_EQ(draw.tint->high, 0u);
+
+  state.numTevStages = 2;
+  state.colorRegs[GX_TEVREG0] = {1, 238.f / 255, 64.f / 255, 0};
+  a.colorPass = {GX_CC_C0, GX_CC_C1, GX_CC_TEXC, GX_CC_ZERO};
+  a.alphaPass = {GX_CA_A0, GX_CA_TEXA, GX_CA_TEXA, GX_CA_ZERO};
+  auto& b = state.tevStages[1];
+  b.texMapId = GX_TEXMAP1;
+  b.texCoordId = GX_TEXCOORD1;
+  b.tevSwapTex = GX_TEV_SWAP1;
+  b.colorPass = {GX_CC_ZERO, GX_CC_RASC, GX_CC_C0, GX_CC_ZERO};
+  b.alphaPass = {GX_CA_ZERO, GX_CA_TEXA, GX_CA_APREV, GX_CA_ZERO};
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  ASSERT_TRUE(draw.secondary && draw.secondary->uiMask);
+  EXPECT_EQ(draw.secondary->map, GX_TEXMAP1);
+  ASSERT_TRUE(draw.tint);
+  EXPECT_EQ(draw.tint->high, 0xffee40u);
+  state.tevSwapTable[1].alpha = GX_CH_RED;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_FALSE(draw.secondary);
+}
+
+TEST_F(D3D9Decode, UiGlowBlendsTwoLayersBeforeTintAndMask) {
+  state.projType = GX_ORTHOGRAPHIC;
+  state.numTevStages = 4;
+  state.colorRegs[GX_TEVREG0] = {1, 1, 1, 146.f / 255};
+  state.colorRegs[GX_TEVREG1] = {1, 1, 1, 200.f / 255};
+  state.kcolors[0] = {1, 221.f / 255, 175.f / 255, 1};
+  state.tcgs[1].src = state.tcgs[3].src = GX_TG_TEX0;
+  auto& a = state.tevStages[0];
+  a.texMapId = GX_TEXMAP1;
+  a.texCoordId = GX_TEXCOORD1;
+  a.colorPass.d = GX_CC_TEXC;
+  auto& b = state.tevStages[1];
+  b.texMapId = GX_TEXMAP3;
+  b.texCoordId = GX_TEXCOORD3;
+  b.colorPass = {GX_CC_CPREV, GX_CC_TEXC, GX_CC_A0, GX_CC_ZERO};
+  auto& mask = state.tevStages[2];
+  mask.texMapId = GX_TEXMAP0;
+  mask.texCoordId = GX_TEXCOORD0;
+  mask.indTexMtxId = GX_ITM_0;
+  mask.colorPass = {GX_CC_CPREV, GX_CC_TEXC, GX_CC_A1, GX_CC_ZERO};
+  mask.alphaPass = {GX_CA_ZERO, GX_CA_RASA, GX_CA_TEXA, GX_CA_ZERO};
+  auto& tint = state.tevStages[3];
+  tint.kcSel = GX_TEV_KCSEL_K0;
+  tint.colorPass = {GX_CC_ZERO, GX_CC_KONST, GX_CC_CPREV, GX_CC_ZERO};
+  tint.alphaPass.d = GX_CA_APREV;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  ASSERT_TRUE(draw.secondary && draw.secondary->uiGlow && draw.secondary->shade);
+  EXPECT_EQ(map, GX_TEXMAP1);
+  EXPECT_EQ(draw.secondary->shade->map, GX_TEXMAP3);
+  EXPECT_EQ(draw.secondary->map, GX_TEXMAP0);
+  EXPECT_EQ(draw.secondary->uiGlow->firstWeight, 146);
+  EXPECT_EQ(draw.secondary->uiGlow->secondWeight, 200);
+  EXPECT_EQ(draw.secondary->uiGlow->tint, 0xffddafu);
+  state.tcgs[3].src = GX_TG_TEX1;
+  ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+  EXPECT_FALSE(draw.secondary);
+}
+
 TEST_F(D3D9Decode, UnblendedOrthoTrimWritesZeroWithoutVertexColors) {
   state.projType = GX_ORTHOGRAPHIC;
   state.blendMode = GX_BM_NONE;
@@ -560,6 +712,92 @@ TEST_F(D3D9Decode, TextureAlphaTracksAnimatedRegisterWithoutChangingVertices) {
   state.tevSwapTable[GX_TEV_SWAP0].alpha = GX_CH_RED;
   ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
   EXPECT_FALSE(draw.textureAlphaFactor);
+}
+
+TEST_F(D3D9Decode, GrassShineDoesNotMaskStandingCutOrScaledBlades) {
+  state.projType = GX_PERSPECTIVE;
+  state.depthCompare = state.depthUpdate = true;
+  state.blendMode = GX_BM_NONE;
+  state.alphaCompare = {GX_GEQUAL, 128, GX_AOP_AND, GX_LEQUAL, 255};
+  state.numChans = 1;
+  state.colorChannelConfig[GX_ALPHA0].matSrc = GX_SRC_VTX;
+  state.numTevStages = 2;
+  auto& base = state.tevStages[0];
+  auto& shine = state.tevStages[1];
+  base.texMapId = shine.texMapId = GX_TEXMAP0;
+  base.texCoordId = shine.texCoordId = GX_TEXCOORD0;
+  base.channelId = shine.channelId = GX_COLOR0A0;
+  base.colorPass = {GX_CC_ZERO, GX_CC_RASC, GX_CC_TEXC, GX_CC_ZERO};
+  base.alphaPass = {GX_CA_ZERO, GX_CA_A1, GX_CA_RASA, GX_CA_RASA};
+  base.alphaOp.bias = GX_TB_SUBHALF;
+  shine.colorPass = {GX_CC_ZERO, GX_CC_APREV, GX_CC_C1, GX_CC_CPREV};
+  shine.colorOp.scale = GX_CS_SCALE_4;
+  shine.alphaPass.d = GX_CA_TEXA;
+  shine.alphaOp.outReg = GX_TEVREG2;
+
+  set(GX_VA_CLR0, GX_DIRECT, GX_CLR_RGBA, GX_RGBA8);
+  for (u8 alpha : {128, 121, 115}) {
+    state.colorRegs[GX_TEVREG1] = {1, 1, 1, alpha == 128 ? 82.f / 255 : 0.f};
+    ASSERT_TRUE(decode({0, 0, 1, 2, 3, 0, 1, 0, 1, 2, 3, alpha, 0, 1, 1, 2, 3, 0}));
+    EXPECT_TRUE(draw.textureAlphaOnly);
+    EXPECT_FALSE(draw.textureAlphaFactor);
+    EXPECT_EQ(draw.alphaFunc, GX_GEQUAL);
+    EXPECT_EQ(draw.alphaRef, 128u);
+    EXPECT_EQ(draw.vertices[0].color >> 24, 0u);
+    EXPECT_EQ(draw.vertices[1].color >> 24, alpha);
+  }
+
+  // The immediate path uses indexed strips and writes a signed A2 before
+  // each blade. The final stage overwrites A2 instead of reading it.
+  const u8 pos[]{0, 0, 0, 1, 1, 0, 1, 1};
+  const u8 clr[]{255, 255, 255, 0, 255, 255, 255, 128, 255, 255, 255, 115};
+  set(GX_VA_POS, GX_INDEX8, GX_POS_XY, GX_U8);
+  set(GX_VA_CLR0, GX_INDEX8, GX_CLR_RGBA, GX_RGBA8);
+  state.arrays[GX_VA_POS] = {pos, sizeof(pos), 2, false};
+  state.arrays[GX_VA_CLR0] = {clr, sizeof(clr), 4, false};
+  for (int frame = -40; frame <= -2; ++frame) {
+    const float height = frame == -2 ? 1.f : -frame / 40.f;
+    state.pnMtx[0].pos.m1[1] = height;
+    state.colorRegs[GX_TEVREG2] = {0, 0, 0, float(-256 - frame * 256 / 40) / 255};
+    const u8 tip = frame == -2 ? 2 : 1;
+    ASSERT_TRUE(decode({0, 0, 1, tip, 2, 0, 3, tip}, 4, GX_TRIANGLESTRIP));
+    EXPECT_TRUE(draw.textureAlphaOnly);
+    EXPECT_EQ(draw.modelView[5], height);
+    EXPECT_EQ(draw.indices.size(), 6u);
+    EXPECT_EQ(draw.vertices[1].color >> 24, clr[4 * tip + 3]);
+  }
+}
+
+TEST_F(D3D9Decode, FinalAlphaMustCopyTheSameUnmodifiedTextureSample) {
+  state.numTevStages = 3;
+  auto& base = state.tevStages[0];
+  auto& last = state.tevStages[2];
+  base.texMapId = last.texMapId = GX_TEXMAP1;
+  base.texCoordId = last.texCoordId = GX_TEXCOORD1;
+  base.colorPass.d = GX_CC_TEXC;
+  base.alphaPass.d = GX_CA_RASA;
+  last.alphaPass.a = GX_CA_TEXA;
+  const auto check = [&](bool expected) {
+    ASSERT_TRUE(decode({0, 0, 1, 0, 0, 1}));
+    EXPECT_EQ(draw.textureAlphaOnly, expected);
+  };
+  check(true);
+  const auto reject = [&](auto& field, auto value) {
+    const auto saved = field;
+    field = value;
+    check(false);
+    field = saved;
+  };
+  reject(last.texMapId, GX_TEXMAP0);
+  reject(last.texCoordId, GX_TEXCOORD0);
+  reject(last.indTexMtxId, GX_ITM_0);
+  reject(state.tevSwapTable[0].alpha, GX_CH_RED);
+  reject(last.alphaOp.op, GX_TEV_SUB);
+  reject(last.alphaOp.bias, GX_TB_ADDHALF);
+  reject(last.alphaOp.scale, GX_CS_SCALE_2);
+  reject(last.alphaPass.d, GX_CA_A2);
+  last.alphaPass = {GX_CA_ZERO, GX_CA_TEXA, GX_CA_APREV, GX_CA_ZERO};
+  check(false);
 }
 
 TEST_F(D3D9Decode, TwilightSquaresKeepBlackFactorAndIndependentVertexAlpha) {

@@ -52,6 +52,12 @@ if (AURORA_ENABLE_D3D9 AND EXISTS "${_remix_include}/remix/remix_c.h")
   target_compile_definitions(d3d9_local_lights_tests PRIVATE NOMINMAX)
   target_link_libraries(d3d9_local_lights_tests PRIVATE gtest gtest_main)
   gtest_discover_tests(d3d9_local_lights_tests)
+
+  add_executable(remix_grass_tests remix_grass_test.cpp)
+  target_include_directories(remix_grass_tests PRIVATE ../include ../lib "${_remix_include}")
+  target_compile_definitions(remix_grass_tests PRIVATE NOMINMAX)
+  target_link_libraries(remix_grass_tests PRIVATE gtest gtest_main)
+  gtest_discover_tests(remix_grass_tests)
 endif ()
 
 add_executable(os_time_tests
@@ -106,6 +112,8 @@ if (AURORA_ENABLE_GX)
   )
 
   if (AURORA_ENABLE_D3D9)
+    # Exercise the real fog marker decoder without linking a D3D9 device.
+    target_compile_definitions(gx_fifo_tests PRIVATE AURORA_TEST_D3D9_FOG)
     target_sources(gx_fifo_tests PRIVATE gx_d3d9_decode_test.cpp d3d9_particle_mask_test.cpp
       ../lib/gx/d3d9_decode.cpp ../lib/gx/d3d9_fog.cpp)
   endif ()

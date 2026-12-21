@@ -1,4 +1,5 @@
 #include "../d3d9/fog.hpp"
+#include "d3d9_decode.hpp"
 #include "gx.hpp"
 
 #include <algorithm>
@@ -11,6 +12,10 @@ namespace aurora::d3d9 {
 namespace {
 constexpr Module Log{"d3d9.fog"};
 std::vector<FogV1> states;
+struct SdkPacket {
+  uint32_t ticket, index;
+};
+std::vector<SdkPacket> sdkPackets;
 uint32_t previous{};
 bool hasRuntime{};
 
@@ -69,35 +74,48 @@ uint32_t intern(const FogV1& data) {
   return previous;
 }
 
-const char* resolve(Draw& d, const gx::GXState& state, uint32_t width) {
+const char* resolve(Draw& d, const gx::GXState& state, uint32_t width,
+                    const AuroraEnvironmentFog* environment = nullptr) {
   const auto& f = state.fog;
   if (d.sky) return "sky";
   if (!d.perspective) return "ortho";
   // MA06 carries atmospheric colour. MA09's neutral multiply fog is not a surface tint.
   const bool murk = d.waterGroup && d.waterLayer == AURORA_WATER_MURK && d.water == WaterRole::Murk;
   if (!murk && (d.water != WaterRole::None || d.waterLayer != AURORA_WATER_NONE)) return "water";
-  if (f.type == GX_FOG_NONE) return "off";
-  if (f.type != GX_FOG_PERSP_LIN && (f.type < GX_FOG_PERSP_EXP || f.type > GX_FOG_PERSP_REVEXP2)) return "mode";
-  if (f.a == 0.f) return "degenerate";
+  if (!environment) {
+    if (f.type == GX_FOG_NONE) return "off";
+    if (f.type != GX_FOG_PERSP_LIN && (f.type < GX_FOG_PERSP_EXP || f.type > GX_FOG_PERSP_REVEXP2)) return "mode";
+    if (f.a == 0.f) return "degenerate";
+  }
   const auto& m = d.projection;
   if (m[8] || m[9] || m[12] || m[13] || m[14] != -1.f || m[15]) return "projection";
 
-  // Forward depth at eye Z = -D is maxZ + (maxZ-minZ)*(-GX22 + GX23/D).
-  // Use the original GX coefficient before the DX9 conversion rounds GX22-1.
-  // The original Aurora shader reverses Z, including the viewport endpoints.
-  const double span = double(d.maxZ) - d.minZ;
-  FogV1 data{static_cast<uint32_t>(f.type), pack_rgb(f), f.a,
-             float(double(f.b) - d.maxZ + span * state.proj.m2[2]), float(-span * m[11]), f.c};
+  FogV1 data{};
+  if (environment) {
+    // Source-less geometry has no quantized BP registers. The shader already
+    // knows linear view depth, so encode (range * D - start) / (end - start).
+    const float span = environment->endZ - environment->startZ;
+    if (!std::isfinite(span) || span <= 0.f || environment->rgb > 0xffffffu) return "invalid";
+    data = {GX_FOG_PERSP_LIN, environment->rgb, 1.f / span, 0.f, 1.f, environment->startZ / span};
+  } else {
+    // Use the original GX coefficient before the DX9 conversion rounds GX22-1.
+    // Forward depth at eye Z = -D is maxZ + (maxZ-minZ)*(-GX22 + GX23/D).
+    const double span = double(d.maxZ) - d.minZ;
+    data = {static_cast<uint32_t>(f.type), pack_rgb(f), f.a,
+            float(double(f.b) - d.maxZ + span * state.proj.m2[2]), float(-span * m[11]), f.c};
+  }
   if (!std::isfinite(data.a) || !std::isfinite(data.bMinusP) || !std::isfinite(data.negQ) ||
       !std::isfinite(data.c) || data.negQ <= 0.f) return "invalid";
-  if (f.rangeEnabled) {
+  if (environment ? environment->rangeEnabled : f.rangeEnabled) {
     // Same normalized offset and pair ordering as build_fog_range_lut.
     const auto& lv = state.logicalViewport;
     const float rw = std::max(d.width, 1.f);
     data.xScale = 2.f * width / rw;
-    data.xBias = -2.f * ((f.rangeCenter - lv.left) / std::max(lv.width, 1.f) + d.x / rw);
+    const int center = environment ? ((environment->center + 342) & 1023) - 342 : f.rangeCenter;
+    data.xBias = -2.f * ((center - lv.left) / std::max(lv.width, 1.f) + d.x / rw);
     if (!width || !std::isfinite(data.xScale) || !std::isfinite(data.xBias)) return "invalid";
-    for (unsigned i = 0; i < data.k.size(); ++i) data.k[i] = f.rangeK[i ^ 1u] / 64.f;
+    for (unsigned i = 0; i < data.k.size(); ++i)
+      data.k[i] = (environment ? environment->k[i ^ 1u] & 0xfff : f.rangeK[i ^ 1u]) / 64.f;
   }
   d.fogIndex = intern(data);
   return murk ? "murk" : "world";
@@ -108,6 +126,7 @@ void begin_fog_frame(bool runtime) noexcept {
   hasRuntime = runtime;
   previous = 0;
   states.clear();
+  sdkPackets.clear();
   trace.begin();
 }
 void finish_fog_trace() noexcept { trace.finish(); }
@@ -133,6 +152,23 @@ void capture_fog(Draw& d, const gx::GXState& state, uint32_t width) noexcept {
              lv.width, d.x, d.width, d.minZ, d.maxZ, state.proj.m2[2], state.proj.m2[3], d.perspective, d.sky,
              unsigned(d.waterLayer), d.terrainOverlay, d.blendMode, d.srcBlend, d.dstBlend, d.alphaFunc, d.depthTest,
              d.depthWrite, d.vertex_count(), d.indices.size());
+}
+
+void capture_sdk_fog(uint32_t ticket, const gx::GXState& state, uint32_t width,
+                     const AuroraEnvironmentFog* environment) noexcept {
+  if (!hasRuntime || !ticket) return;
+  Draw draw{};
+  gx::set_d3d9_projection(draw, state);
+  resolve(draw, state, width, environment);
+  sdkPackets.push_back({ticket, draw.fogIndex});
+}
+
+const FogV1* sdk_fog_data(uint32_t ticket) noexcept {
+  // Only a handful of packets per visible room. Resolve once per range after
+  // the FIFO drain, so a skipped command can never shift later assignments.
+  const auto it = std::find_if(sdkPackets.begin(), sdkPackets.end(),
+                               [ticket](SdkPacket p) { return p.ticket == ticket; });
+  return it == sdkPackets.end() ? nullptr : fog_data(it->index);
 }
 
 const FogV1* fog_data(uint32_t index) noexcept {

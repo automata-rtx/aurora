@@ -86,7 +86,13 @@ struct CloudBlend {
   uint32_t shadow{}, lit{}; // RGB endpoints, with final opacity in lit.a
   uint8_t weight{};
 };
+struct UiGlow {
+  uint32_t tint{};
+  uint8_t firstWeight{}, secondWeight{};
+};
 struct SecondaryTexture {
+  std::optional<UiGlow> uiGlow;
+  bool uiMask{}; // square the first sample's alpha and multiply by the second
   std::optional<CloudBlend> cloud;
   bool coverageMasks{}; // both extra samples multiply alpha, preserving base RGB
   bool groundBlend{}; // diffuse alpha selects the base albedo, not opacity
@@ -122,6 +128,7 @@ struct Draw {
   uint32_t fogIndex{}; // Frame-local metadata, zero means no GX fog.
   uint32_t characterPose{}; // Frame-local index shared by all fragments of a material.
   bool sky{}, rasterAlphaOnly{}, terrainOverlay{};
+  bool textureAlphaOnly{}; // earlier raster alpha contributes to shading, not coverage
   bool rasterColorOnly{}; // texture supplies coverage only, preserve unlit vertex RGB
   bool authoredVertexColor{}; // matched room TEV; only use with the Remix vertex-color override
   WaterRole water{};
@@ -176,6 +183,9 @@ void set_procedural_water(bool enabled) noexcept;
 void set_water_ripples(int strength, int size, int smoothing) noexcept;
 void set_directional_light(unsigned slot, float x, float y, float z, float r, float g, float b) noexcept;
 bool has_local_lights() noexcept;
+bool has_grass() noexcept;
+bool queue_grass(const unsigned char* rgb5a3, unsigned quality, bool scattering, bool cut,
+                 const AuroraGrassMesh* meshes, unsigned variants, const float* world, unsigned count) noexcept;
 bool has_twilight_lights() noexcept;
 void set_twilight_light(unsigned slot, const AuroraTwilightLight& light) noexcept;
 void set_local_lights(const AuroraLocalLight* lights, unsigned count) noexcept;

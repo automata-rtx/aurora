@@ -135,6 +135,23 @@ void aurora_d3d9_twilight_room(int enabled) {
   GX_WRITE_U8(enabled != 0);
 }
 
+static u32 write_sdk_fog(const AuroraEnvironmentFog* environment) {
+  // Producer thread only. Do not use a pointer into the pending transform list.
+  static u32 ticket = 0;
+  if (++ticket == 0) ++ticket;
+  GX_WRITE_AURORA(GX_AURORA_SDK_FOG);
+  GX_WRITE_U32(ticket);
+  GX_WRITE_U8(environment != nullptr);
+  if (environment) GX_WRITE_DATA(environment, sizeof(*environment));
+  return ticket;
+}
+
+uint32_t aurora_d3d9_capture_sdk_fog(void) { return write_sdk_fog(nullptr); }
+
+uint32_t aurora_d3d9_capture_environment_fog(const AuroraEnvironmentFog* environment) {
+  return environment ? write_sdk_fog(environment) : 0;
+}
+
 void aurora_d3d9_fog_label(const char* name) {
   GX_WRITE_AURORA(GX_AURORA_FOG_LABEL);
   GXWriteString(name ? name : "");
