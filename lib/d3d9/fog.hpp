@@ -20,6 +20,7 @@ const FogV1* sdk_fog_data(uint32_t ticket) noexcept;
 // the FIFO consumer, then read after the drain barrier through the end of replay.
 void begin_fog_frame(bool runtime) noexcept;
 void finish_fog_trace() noexcept;
+void delay_linear_fog(float fraction) noexcept; // once after the FIFO drain, before SDK and DX9 replay
 bool fog_tracing() noexcept;
 void fog_label(std::string name) noexcept;
 void capture_fog(Draw& draw, const gx::GXState& state, uint32_t targetWidth) noexcept;

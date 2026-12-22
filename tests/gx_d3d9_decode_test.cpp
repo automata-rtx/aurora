@@ -6,6 +6,7 @@
 #include "d3d9/water_normal.hpp"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstring>
 
 namespace aurora::gx {
@@ -95,6 +96,41 @@ TEST_F(GXFifoTest, Fog_FinalRegistersSurviveDecodeAndViewportAdjustment) {
     EXPECT_NEAR(data->a * z / (data->bMinusP * z + data->negQ) - data->c, expected, 1e-6);
   }
   d3d9::finish_fog_trace();
+}
+
+TEST_F(GXFifoTest, Fog_DaylightPreservesShortRangesAndFullCoverage) {
+  auto& state = gxState();
+  state.projType = GX_PERSPECTIVE;
+  state.proj.m2 = {0, 0, -10.f / 159990.f, -1600000.f / 159990.f};
+  state.proj.m3 = {0, 0, -1, 0};
+  state.logicalViewport = state.renderViewport = {0, 0, 640, 480, 0, 1};
+  d3d9::begin_fog_frame(true);
+  AuroraEnvironmentFog profile{500.f, 120500.f, 0xb67858, 0, 320, {}};
+  const auto longRange = aurora_d3d9_capture_environment_fog(&profile);
+  const auto shared = aurora_d3d9_capture_environment_fog(&profile);
+  profile.endZ = 6000.f;
+  const auto local = aurora_d3d9_capture_environment_fog(&profile);
+  profile.startZ = -3000.f;
+  profile.endZ = 120500.f;
+  const auto dense = aurora_d3d9_capture_environment_fog(&profile);
+  decode_fifo(capture_fifo());
+  const auto* fog = d3d9::sdk_fog_data(longRange);
+  ASSERT_NE(fog, nullptr);
+  ASSERT_NE(d3d9::sdk_fog_data(local), nullptr);
+  ASSERT_NE(d3d9::sdk_fog_data(dense), nullptr);
+  const auto before = *fog;
+  const auto shortFog = *d3d9::sdk_fog_data(local);
+  const auto denseFog = *d3d9::sdk_fog_data(dense);
+  d3d9::delay_linear_fog(1.f);
+  EXPECT_EQ(*fog, before);
+  d3d9::delay_linear_fog(0.25f);
+  EXPECT_EQ(fog, d3d9::sdk_fog_data(shared));
+  EXPECT_EQ(fog->rgb, before.rgb);
+  EXPECT_NEAR(fog->a * 30500.f - fog->c, 0.f, 1e-6f);
+  EXPECT_NEAR(fog->a * 120500.f - fog->c, 1.f, 1e-6f);
+  EXPECT_EQ(*d3d9::sdk_fog_data(local), shortFog);
+  EXPECT_EQ(*d3d9::sdk_fog_data(dense), denseFog);
+  d3d9::begin_fog_frame(false);
 }
 
 TEST_F(GXFifoTest, Fog_SdkTicketsRespectPacketStateAndExplicitEnvironment) {
@@ -1731,6 +1767,17 @@ TEST_F(D3D9Decode, TwilightRoomColorRequiresOpaqueLitVertexCloudRecipe) {
   EXPECT_EQ(draw.vertices[0].color, 0x7800fcffu);
   EXPECT_EQ(draw.vertices[1].color, 0x0003ffffu);
   EXPECT_EQ(draw.vertices[2].color, 0xff960609u);
+}
+
+TEST_F(D3D9Decode, DaylightShadeHasAFloorAndKeepsAlpha) {
+  const auto shade = d3d9::daylight_shade_table(.65f);
+  EXPECT_EQ(shade[0], 89u);
+  EXPECT_EQ(shade[255], 255u);
+  EXPECT_TRUE(std::is_sorted(shade.begin(), shade.end()));
+  draw.vertices.resize(1);
+  draw.vertices[0].color = 0x730080ff;
+  d3d9::apply_daylight_shade(draw, shade);
+  EXPECT_EQ(draw.vertices[0].color, 0x735983ffu);
 }
 
 TEST_F(D3D9Decode, TerrainOverlayRequiresBlendedTexturedWorldGeometryAndReferencedAlpha) {

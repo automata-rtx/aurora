@@ -593,6 +593,13 @@ int aurora_d3d9_has_sky_probe(void) {
   return aurora::d3d9::has_sky_probe();
 }
 
+void aurora_d3d9_set_weather(float rain, float cloudShadowStrength) {
+  aurora::d3d9::set_weather(rain, cloudShadowStrength);
+}
+void aurora_d3d9_set_daylight(AuroraDaylight daylight) {
+  aurora::d3d9::set_daylight(daylight);
+}
+
 bool aurora_d3d9_has_physical_sky(void) {
   return aurora::d3d9::has_physical_sky();
 }
@@ -641,6 +648,8 @@ void aurora_d3d9_set_directional_light(unsigned slot, float x, float y, float z,
 int aurora_d3d9_has_character_pose(void) { return 0; }
 int aurora_d3d9_has_sky_probe(void) { return 0; }
 bool aurora_d3d9_has_physical_sky(void) { return false; }
+void aurora_d3d9_set_weather(float, float) {}
+void aurora_d3d9_set_daylight(AuroraDaylight) {}
 bool aurora_d3d9_set_physical_sky(const AuroraPhysicalSkyV1*) { return false; }
 bool aurora_d3d9_has_sky_clouds(void) { return false; }
 bool aurora_d3d9_set_physical_sky_v2(const AuroraPhysicalSkyV1*, const AuroraSkyClouds*) { return false; }

@@ -15,6 +15,16 @@ enum AuroraSkyList { AURORA_SKY_END, AURORA_SKY_NORMAL, AURORA_SKY_TWILIGHT };
 void aurora_d3d9_set_sky(enum AuroraSkyList list);
 int aurora_d3d9_has_sky_probe(void);
 
+// Before replay, each frame. Both values are normalized and independent of sky selection.
+void aurora_d3d9_set_weather(float rain, float cloudShadowStrength);
+
+// Optional per-frame adjustments for the accepted physical sky. Zero is neutral.
+// Boost is additive to the sun's multiplier. The remaining fields are fractions.
+typedef struct AuroraDaylight {
+    float sunBoost, vertexShading, fogDelay, bloomReduction;
+} AuroraDaylight;
+void aurora_d3d9_set_daylight(AuroraDaylight daylight);
+
 // Window thread, before replay. Colours are normalized game RGBA. sky.a is 1.
 // Skip the original sky only when the receiver accepts this frame's snapshot.
 typedef struct AuroraPhysicalSkyV1 {
@@ -90,7 +100,7 @@ void aurora_d3d9_water_group(const void* instance, enum AuroraWaterLayer layer);
 #define GX_AURORA_TERRAIN_ROLE 0x003D
 enum AuroraTerrainRole {
     AURORA_TERRAIN_NONE, AURORA_TERRAIN_OVERLAY, AURORA_TERRAIN_PAINTED_BASE,
-    AURORA_TERRAIN_SOFT_SHADING, AURORA_TERRAIN_TINT
+    AURORA_TERRAIN_SOFT_SHADING, AURORA_TERRAIN_TINT, AURORA_TERRAIN_ROOM_SHADE
 };
 void aurora_d3d9_terrain_role(enum AuroraTerrainRole role);
 void aurora_d3d9_terrain_overlay(int enabled);

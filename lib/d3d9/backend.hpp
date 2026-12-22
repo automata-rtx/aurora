@@ -131,6 +131,7 @@ struct Draw {
   bool textureAlphaOnly{}; // earlier raster alpha contributes to shading, not coverage
   bool rasterColorOnly{}; // texture supplies coverage only, preserve unlit vertex RGB
   bool authoredVertexColor{}; // matched room TEV; only use with the Remix vertex-color override
+  bool daylightShade{}; // eligible room draw, resolved after the sky and lights arrive
   WaterRole water{};
   uint64_t waterGroup{};
   AuroraWaterLayer waterLayer{};
@@ -162,6 +163,22 @@ inline void apply_room_vertex_gain(Draw& draw) noexcept {
   for (auto& vertex : draw.vertices) {
     const auto c = vertex.color;
     vertex.color = (c & 0xff000000u) | (gain(c >> 16) << 16) | (gain(c >> 8) << 8) | gain(c);
+  }
+}
+
+// One table per presentation. Preserve the diffuse alpha and the white endpoint.
+inline std::array<uint8_t, 256> daylight_shade_table(float strength) noexcept {
+  std::array<uint8_t, 256> table{};
+  for (unsigned i = 0; i < table.size(); ++i)
+    table[i] = uint8_t(255.f - strength * (255.f - float(i * i) / 255.f) + 0.5f);
+  return table;
+}
+
+inline void apply_daylight_shade(Draw& draw, const std::array<uint8_t, 256>& table) noexcept {
+  for (auto& vertex : draw.vertices) {
+    const auto c = vertex.color;
+    vertex.color = (c & 0xff000000u) | (table[(c >> 16) & 255] << 16) |
+                   (table[(c >> 8) & 255] << 8) | table[c & 255];
   }
 }
 
@@ -200,6 +217,8 @@ bool offscreen() noexcept;
 bool sky() noexcept;
 bool has_sky_probe() noexcept;
 bool has_physical_sky() noexcept;
+void set_weather(float rain, float cloudShadowStrength) noexcept;
+void set_daylight(AuroraDaylight daylight) noexcept;
 bool set_physical_sky(const AuroraPhysicalSkyV1* sky) noexcept;
 bool has_sky_clouds() noexcept;
 bool set_physical_sky_v2(const AuroraPhysicalSkyV1* sky, const AuroraSkyClouds* clouds) noexcept;

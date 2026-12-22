@@ -87,6 +87,8 @@ bool s_offscreen{};
 SkyFrame s_sky{};
 using SetTwilightSky = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD);
 SetTwilightSky s_setTwilightSky{};
+using SetWeather = HRESULT(WINAPI*)(IDirect3DDevice9*, float, float);
+SetWeather s_setWeather{};
 static_assert(sizeof(AuroraPhysicalSkyV1) == 160 && offsetof(AuroraPhysicalSkyV1, controls) == 144);
 using SetPhysicalSky = HRESULT(WINAPI*)(IDirect3DDevice9*, const AuroraPhysicalSkyV1*);
 SetPhysicalSky s_setPhysicalSky{};
@@ -95,6 +97,7 @@ static_assert(sizeof(AuroraSkyClouds) == 46952 && offsetof(AuroraSkyClouds, quad
 using SetPhysicalSkyV2 = HRESULT(WINAPI*)(IDirect3DDevice9*, const AuroraPhysicalSkyV1*, const AuroraSkyClouds*);
 SetPhysicalSkyV2 s_setPhysicalSkyV2{};
 bool s_physicalSky{};
+AuroraDaylight s_daylight{};
 struct SkyBuffers {
   ComPtr<IDirect3DVertexBuffer9> vertices;
   ComPtr<IDirect3DIndexBuffer9> indices;
@@ -267,6 +270,7 @@ bool create_device(HWND hwnd, UINT width, UINT height) noexcept {
       s_remix = sdk;
       // The optional frame exports enqueue work on the registered device's command stream.
       s_setTwilightSky = reinterpret_cast<SetTwilightSky>(GetProcAddress(s_module, "DusklightTwilightSkyV1"));
+      s_setWeather = reinterpret_cast<SetWeather>(GetProcAddress(s_module, "DusklightWeatherV1"));
       s_setPhysicalSky = reinterpret_cast<SetPhysicalSky>(GetProcAddress(s_module, "DusklightPhysicalSkyV1"));
       s_setPhysicalSkyV2 = reinterpret_cast<SetPhysicalSkyV2>(GetProcAddress(s_module, "DusklightPhysicalSkyV2"));
       s_setBloom = reinterpret_cast<SetBloom>(GetProcAddress(s_module, "DusklightBloomV1"));
@@ -1128,7 +1132,14 @@ void enqueue(Draw&& draw) noexcept {
 bool offscreen() noexcept { return s_offscreen; }
 bool sky() noexcept { return s_sky.inList; }
 bool has_sky_probe() noexcept { return active() && s_initializeRemix; }
+void set_weather(float rain, float cloudShadowStrength) noexcept {
+  if (s_inScene && s_setWeather)
+    check(s_setWeather(s_device.Get(), rain, cloudShadowStrength), "DusklightWeatherV1");
+}
 bool has_physical_sky() noexcept { return s_inScene && s_setPhysicalSky; }
+void set_daylight(AuroraDaylight daylight) noexcept {
+  if (s_inScene) s_daylight = daylight;
+}
 bool set_physical_sky(const AuroraPhysicalSkyV1* sky) noexcept {
   // Submit on the window thread before replay. S_FALSE requests raster fallback.
   // Both sides expire the snapshot each frame, so clearing an inactive sky is free.
@@ -1176,6 +1187,7 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
   s_inScene = true;
   begin_fog_frame(s_setFog != nullptr);
   s_sky = {};
+  s_daylight = {};
   s_physicalSky = false;
   s_bloom = {};
   s_directionalLights = {};
@@ -1190,6 +1202,23 @@ bool begin_frame(uint32_t width, uint32_t height) noexcept {
 
 void replay() noexcept {
   finish_fog_trace();
+  // Both sky submission and lighting can arrive after room geometry. Never
+  // apply yesterday's state to a menu, a rejected sky or a moon-only frame.
+  const bool daylight = s_inScene && s_physicalSky && s_directionalLights[0].Type == D3DLIGHT_DIRECTIONAL;
+  const bool shadeRooms = daylight && s_daylight.vertexShading > 0.f;
+  std::array<uint8_t, 256> shadeTable;
+  if (shadeRooms) shadeTable = daylight_shade_table(std::min(1.f, s_daylight.vertexShading));
+  if (daylight) {
+    auto& sun = s_directionalLights[0].Diffuse;
+    const float scale = 1.f + s_daylight.sunBoost;
+    sun.r *= scale;
+    sun.g *= scale;
+    sun.b *= scale;
+    delay_linear_fog(s_daylight.fogDelay);
+    if (s_bloom.glowEnabled && s_bloom.mode == AURORA_BLOOM_DUSK && s_bloom.threshold > 110) {
+      s_bloom.threshold -= uint8_t((s_bloom.threshold - 110) * s_daylight.bloomReduction + 0.5f);
+    }
+  }
   if (s_inScene && s_setTwilightSky) {
     check(s_setTwilightSky(s_device.Get(), static_cast<DWORD>(s_sky.resolve(s_physicalSky))), "DusklightTwilightSkyV1");
   }
@@ -1340,7 +1369,8 @@ void replay() noexcept {
     }
     const bool decal = draw.terrainOverlay && !bound && s_setStaticDecal &&
                        check(s_setStaticDecal(d, &previous), "DusklightStaticDecalV1");
-    const bool authored = (draw.authoredVertexColor || draw.rasterColorOnly) &&
+    const bool shade = shadeRooms && draw.daylightShade;
+    const bool authored = (draw.authoredVertexColor || draw.rasterColorOnly || shade) &&
                           !bound && !draw.terrainOverlay && s_setVertexColor &&
                           check(s_setVertexColor(d, &previous), "DusklightSetVertexColorV1");
     const bool emissive = draw.emission != AURORA_EMISSION_NONE && !bound && !decal && !authored &&
@@ -1350,6 +1380,7 @@ void replay() noexcept {
                         check(d->GetMaterial(&previous), "Read surface material") &&
                         check(s_setSurfaceFamily(d, &previous, draw.surfaceFamily), "DusklightSurfaceFamilyV1");
     if (authored && draw.authoredVertexColor) apply_room_vertex_gain(draw);
+    if (authored && shade) apply_daylight_shade(draw, shadeTable);
     if (blending != bool(draw.palette)) set_blending(bool(draw.palette));
     transform(D3DTS_VIEW, draw.perspective ? view : identity);
     transform(D3DTS_PROJECTION, to_d3d(projection));
@@ -1497,6 +1528,7 @@ void shutdown() noexcept {
   s_lightEnabled = {};
   s_proceduralWater = false;
   s_setTwilightSky = nullptr;
+  s_setWeather = nullptr;
   s_setPhysicalSky = nullptr;
   s_setPhysicalSkyV2 = nullptr;
   s_physicalSky = false;

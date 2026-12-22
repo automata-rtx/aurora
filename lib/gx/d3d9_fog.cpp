@@ -130,6 +130,18 @@ void begin_fog_frame(bool runtime) noexcept {
   trace.begin();
 }
 void finish_fog_trace() noexcept { trace.finish(); }
+void delay_linear_fog(float fraction) noexcept {
+  if (!(fraction > 0.f && fraction < 1.f)) return;
+  // f' = saturate((f - fraction) / (1 - fraction)). Keep full coverage at
+  // the original far endpoint, including GX range correction and SDK packets.
+  for (auto& fog : states) {
+    // A short material-specific range can coexist with broad room fog.
+    // negQ/a is the uncorrected axial span before the GX depth residual.
+    if (fog.type != GX_FOG_PERSP_LIN || fog.a <= 0.f || fog.c < 0.f || fog.negQ <= 60000.f * fog.a) continue;
+    fog.a /= 1.f - fraction;
+    fog.c = (fog.c + fraction) / (1.f - fraction);
+  }
+}
 bool fog_tracing() noexcept { return trace.file != nullptr; }
 void fog_label(std::string name) noexcept {
   for (auto& ch : name) {

@@ -567,7 +567,7 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
     }
   }
   const bool terrainCandidate = terrainRole == AURORA_TERRAIN_OVERLAY;
-  if (terrainRole != AURORA_TERRAIN_NONE && !terrainCandidate)
+  if (terrainRole != AURORA_TERRAIN_NONE && !terrainCandidate && terrainRole != AURORA_TERRAIN_ROOM_SHADE)
     apply_ground_color(draw, g_gxState, terrainRole);
   draw.terrainOverlay = terrainCandidate && is_terrain_overlay(draw, g_gxState);
   if (emission != AURORA_EMISSION_NONE && !terrainCandidate && !wallActive) {
@@ -580,6 +580,9 @@ static void record_d3d9(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, std::span<
     }
   }
   draw.authoredVertexColor = twilightRoom && !terrainCandidate && is_twilight_room_color(draw, g_gxState);
+  draw.daylightShade = terrainRole == AURORA_TERRAIN_ROOM_SHADE && !twilightRoom && !surfaceFamily &&
+                       emission == AURORA_EMISSION_NONE && g_gxState.numTevStages == 3 &&
+                       is_twilight_room_color(draw, g_gxState);
   if (surfaceFamily && terrainRole == AURORA_TERRAIN_NONE && emission == AURORA_EMISSION_NONE &&
       accepts_surface_family(draw, g_gxState)) draw.surfaceFamily = surfaceFamily;
   d3d9::capture_fog(draw, g_gxState, gfx::get_render_target_size().x);
